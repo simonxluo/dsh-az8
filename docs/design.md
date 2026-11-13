@@ -319,3 +319,156 @@ cli → store → skills → orchestrator → panel → tools → index → clie
 
 冒烟结果：r4（GPT-Image-2 文生图，报价 6）全链路 succeeded → 产物 a1（85,667 B PNG）
 经 `/_dsh/dsh-az8/media?id=a1` 出图（200/206 Range 均通过）。
+
+---
+
+## 14. 0.3.0：更名 az8 / 资产血缘 / 画板集成
+
+> 本节是 0.3.0 的唯一权威设计。与前文冲突处以本节为准。
+> 2026-11-13 实测背景：token 竞态事故（插件轮询与外部 CLI 并发 → refresh token 轮转
+> 错乱 → 服务端吊销整个 token 家族）——本版必须修复。
+
+### 14.0 范围
+
+| 项 | 决定 |
+|---|---|
+| UI 更名 | 「AZ8 生成」→「**az8**」（dock 标题 / nav / 设置区块 / locale zh+en） |
+| 血缘 | 每个 asset 记录 `refs`（输入引用）；「被谁派生」读时反查；UI 展示 `参考 → 本产物 → 派生` 链 |
+| 画板集成 | 面板新增「画板」页签：项目选择 → 节点列表（列表式，非图形）；节点/资产可 deep link 到 studio 网页 |
+| Agent 工具 | 新增 `az8_canvas`（浏览+整理+上传+下载全操作面，含 delete/undo）；**移除 `az8_media`**（其 upload/download 并入） |
+| 宿主 | dsh 0.2.2-rc.3；动工前先验证注册面（sidebarRightTabs/slots/settings.section）与 rc.3 asar 一致 |
+| 竞态修复 | host 侧单飞队列 + 轮询缓存 TTL；README 记录外部并发风险 |
+
+### 14.1 数据模型（state.json schemaVersion 2）
+
+```jsonc
+{
+  "schemaVersion": 2,
+  "settings": { ..., "creditsTtlMs": 60000 },          // 新增
+  "canvasCache": {                                       // 新增
+    "<projectId>": { "nodes": [...], "groups": {...}, "fetchedAt": "…" }
+  },
+  "runs": [ { ..., "refs": [ {"assetId":"a3","role":"reference"} ] } ],   // 新增
+  "assets": [ { ...,                                      // 新增字段：
+    "contentId": "…",        // 画板 displayContentRef.contentId；本地导入资产可空
+    "groupId": "…", "groupName": "…",                     // 画板分组（写入时解析）
+    "source": "imported|generated" } ]
+}
+```
+
+- 血缘只在**写入时记录**：generate 用的引用 → `run.refs` + 各产物的 `asset.refs`。
+  派生关系不落盘，读时 `assets.filter(a => a.refs?.includes(id))`。
+- 迁移 v1→v2：字段缺省补默认，`refs: []`、`source` 按有无 runId 推断，canvasCache 置空。
+  不伪造历史血缘。迁移幂等（重复跑无害），迁移前整文件备份 `state.json.v1.bak`。
+
+### 14.2 模块改动
+
+| 模块 | 改动 |
+|---|---|
+| orchestrator.js | ① 单飞队列 `cliQueue`（串行所有 CLI 调用）② credits/status 结果带 TTL 缓存 ③ generate 记录 refs ④ `session` 生命周期不变 |
+| tools.js | 新增 `az8_canvas`；删 `az8_media`；`az8_generate` 返回值附 refs 摘要 |
+| panel.js | 新增 `/_dsh/dsh-az8/canvas` 路由（项目快照，读 canvasCache+按需刷新）；媒体路由不变 |
+| client.js | 四页签：画板/资产/运行/设置；血缘抽屉；deep link |
+| store.js | schema v2 迁移；血缘反查辅助 `lineageOf(assetId)` |
+
+### 14.3 `az8_canvas` 工具契约
+
+| 动作 | CLI 映射（macOS daemon） | 说明 |
+|---|---|---|
+| `nodes {projectId, search?}` | canvasCache（TTL 5min）/ `canvas inspect` | 列表+搜索，分组结构 |
+| `detail {projectId, viewNodeId}` | `session query canvas.detail --view-node-id` | 单节点详情 |
+| `createNote {projectId, name, content, position}` | `session operation createNote` | 写，等终态 Receipt |
+| `renameNode {projectId, viewNodeId, label}` | `session operation renameNode`（以 capabilities 实名为准） | 写 |
+| `moveNode {projectId, viewNodeId, position}` | `session operation moveNode` | 写 |
+| `group {projectId, viewNodeIds, name?}` / `ungroup` | `session operation …` | 写 |
+| `deleteNode {projectId, viewNodeId, confirm}` | `session operation deleteNode` | **写+破坏性**：`confirm !== true` 工具层直接拒绝，不发 CLI |
+| `undo {projectId}` | `session operation undo` | 写 |
+| `upload {projectId, file, role}` | `canvas upload` | 引用/首末帧；返回新 assetId 并落 journal（source=imported） |
+| `download {projectId, viewNodeId, dest?}` | `canvas download` | 原 az8_media.download |
+
+- 操作名以运行时 `capabilities.summary` 实名为准（存在性预检已由 capabilitiesCache 做）；
+  上表名称是 v0.7.2 契约快照，实现时对不上要用 capabilities 校正并回写本表。
+- 一次一个写操作；Receipt 未到 `waitTimeoutMs` → 状态 `indeterminate`，**不自动重试**。
+- Windows 分支：无 daemon，全部改走 `az8 canvas operation`（process-independent）。本机
+  macOS，分支仅保留代码路径。
+
+### 14.4 面板
+
+- **画板页**：项目选择器（projectsCache，打开时刷新）→ 节点列表：group 作小节标题（嵌套
+  group 展平为「组A / 组B」路径），节点行 = 缩略图（本地有 asset 走媒体路由，否则类型图标）
+  + label + contentType 徽章 + source 徽章（参考/生成/笔记）。点行 → 浮层：大图预览 +
+  血缘链（参考→本节点→派生，缩略图串联，断链显示占位）+ 相关 run + 「在 studio 打开」。
+- **资产页**：卡片加归属 chip（项目名 · 组名 · 来源 run #）；点卡片 → 血缘抽屉（同上）。
+- **运行页**：详情新增两栏「消耗的参考」「产出的资产」（缩略图 + 跳资产页）。
+- **deep link**：优先节点级 URL；实现期在 studio 实测真实格式。取不到节点级 → 退项目级
+  `https://studio.az8.art/projects/<id>`。决策结果回写本节。
+
+### 14.5 边界情况（设计内闭环，测试先行）
+
+**鉴权 / 竞态**
+| 情况 | 行为 |
+|---|---|
+| 未登录 / refresh token 失效（错误串 "can no longer be used safely"） | 归类 `auth-expired`；所有工具返回该码 + 一句指引；面板顶部黄条「az8 需要重新登录：退出 dsh 后运行 az8 login」。**绝不自动调 login** |
+| 外部进程并发使用 az8 CLI（竞态残留） | 插件单飞队列只保证自身串行；检测到 auth-expired 即停所有 CLI 调用直到下次成功 whoami |
+| login 进行中 | 面板轮询只读缓存（TTL），不触发 CLI |
+
+**画板数据**
+| 情况 | 行为 |
+|---|---|
+| 快照超大（实测 34 节点；按 500+ 设计） | 列表按 group 折叠渲染；缓存 5min；`nodes` 工具带 `search` 过滤，不整页灌上下文 |
+| 空 project / 无节点 | 空态文案 + 「去 studio 创建」链接 |
+| group 嵌套 / parentId 指向不存在 group / 节点无 parentId | 统一展平为路径；孤儿与无父节点归「未分组」 |
+| contentBindingStatus ≠ ready / displayContentRef 缺失 | 缩略图占位（「绑定中」/「绑定失败」badge） |
+| contentType 未知新类型 | 类型图标兜底，字符串原样展示 |
+| 快照拉取失败 | 画板页错误态 + 手动重试按钮（不自动重试）；保留上次缓存展示并标注过期时间 |
+
+**血缘**
+| 情况 | 行为 |
+|---|---|
+| 引用资产本地文件被删 | 链上占位「已删除」，lineage 反查不依赖文件存在 |
+| 参考图节点已在画板删除（本地 journal 仍在） | 正常显示，徽章「画板已移除」 |
+| 一图多 run / 一 run 多图 | refs 天然多对多；链 UI 按时间排序 |
+| run 失败但有部分产物 | 产物照常入 journal；run.status=failed 不影响血缘 |
+| v1 旧数据 | refs 空 → 链显示「—」，不推断 |
+| 手动 upload（无 run） | runId=null、refs=[]，链只有自身 |
+
+**写操作 / CLI**
+| 情况 | 行为 |
+|---|---|
+| deleteNode 未带 confirm:true | 工具层拒绝（错误码 `confirm-required`），零 CLI 调用 |
+| 目标节点不存在 / undo 队列空 | CLI 错误透传，按 exit code 分类（沿用 §9） |
+| Receipt 超时 | `indeterminate`：提示用户到 studio 人工核对，不重试 |
+| `resync-required` | 读路径：`session resynchronize` 后重试一次；写路径：中止并报告 |
+| 网页端并发改画板导致操作冲突 | Receipt 错误透传 + 刷新 canvasCache 提示 |
+| 两个 dsh 会话同时 az8_canvas | host 单进程内单飞队列天然串行；sessionRef 同 project 复用 |
+| upload 文件不存在 / 超 az8 限制 | 上传前本地 stat 预检给出可读错误；远端错误透传 |
+
+**面板 / 媒体**
+| 情况 | 行为 |
+|---|---|
+| 本地媒体文件缺失（缩略图 404） | 占位图标 + 「download 补挂」入口 |
+| 项目列表拉取失败 | 选择器显示上次缓存 + 错误标记 |
+| deep link 打开失败 | dsh 内置浏览器兜底显示项目级 URL |
+
+### 14.6 测试计划（先于实现写完）
+
+**单测（fixture 驱动，零真实 API）**
+- store：v1→v2 迁移（干净/脏数据/重复迁移幂等/备份生成）；lineageOf 反查（多代链/断链/多对多）
+- 画板数据整理：嵌套 group 展平 / 孤儿归未分组 / binding 非 ready / 未知 contentType / 500 节点大 fixture 性能
+- 错误分类：auth-expired 串识别；CLI exit code → 分类映射
+- az8_canvas 契约：每动作 → 期望 CLI 命令行（字符串断言）；confirm 缺失拦截；Receipt 超时→indeterminate
+- 缓存：TTL 过期刷新 / 未过期读缓存 / 并发读单飞（同一 TTL 窗口只触发一次 CLI）
+
+**真机冒烟（登录态，人工清单）**
+1. 退出 dsh → az8 login → 启动 dsh → 面板无 auth-expired
+2. 画板页：项目切换 / 分组渲染 / 节点详情 / deep link 落点正确
+3. 生成链路：引用图上传 → generate → 血缘链两端可见（画板浮层 + 资产抽屉 + 运行详情）
+4. az8_canvas：createNote/rename/group 在 studio 网页可见；deleteNode 无 confirm 被拒、有 confirm 生效且可 undo
+5. 竞态回归：dsh 运行中连续手动 az8 projects list ×10 → 插件功能不崩（允许外部报错）
+6. v1 状态文件启动 → 迁移成功且旧资产/运行全在
+
+### 14.7 实现顺序
+
+1. store v2 + 迁移 + 单测 → 2. orchestrator 单飞队列/TTL + 单测 → 3. az8_canvas 工具 + 契约测
+→ 4. panel canvas 路由 + client 四页签/血缘 UI → 5. 更名 + locale → 6. 真机冒烟全清单 →
+7. 回写 §14.3 操作名与 §14.4 deep link 实测结论 → 8. 发版 0.3.0（minor bump）
