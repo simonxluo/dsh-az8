@@ -16,7 +16,7 @@ const store = await import('../store.js');
 
 // 1) 默认状态
 const fresh = store.loadState();
-assert.equal(fresh.schemaVersion, 1);
+assert.equal(fresh.schemaVersion, 2);
 assert.equal(fresh.settings.maxAutoCredits, 30);
 assert.deepEqual(fresh.runs, []);
 

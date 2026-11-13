@@ -25,6 +25,8 @@ const SETTINGS_LIMITS = {
 	maxAutoCredits: { min: 0, max: 100_000 },
 	waitTimeoutMs: { min: 5_000, max: 900_000 },
 	panelPollMs: { min: 1_000, max: 60_000 },
+	creditsTtlMs: { min: 5_000, max: 600_000 },
+	canvasCacheTtlMs: { min: 30_000, max: 3_600_000 },
 };
 
 // --- 路径 -------------------------------------------------------------------
@@ -52,16 +54,19 @@ export function getSkillsDir() { return skillsDir || (setPaths({}), skillsDir); 
 
 export function defaultState() {
 	return {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		settings: {
 			defaultProjectId: '',
 			maxAutoCredits: 30,
 			waitTimeoutMs: 180_000,
 			panelPollMs: 5_000,
+			creditsTtlMs: 60_000,
+			canvasCacheTtlMs: 300_000,
 		},
 		projectsCache: [],
 		runs: [],
 		assets: [],
+		canvasCache: {},
 		meta: { idSeq: { r: 0, a: 0 }, updatedAt: '' },
 	};
 }
@@ -76,6 +81,17 @@ function normalize(loaded) {
 	for (const key of ['projectsCache', 'runs', 'assets']) {
 		merged[key] = Array.isArray(loaded[key]) ? loaded[key] : [];
 	}
+	// v2：canvasCache 数组防护；资产/run 逐条补全血缘字段（refs/source/contentId/group*）。
+	const cache = loaded.canvasCache;
+	merged.canvasCache = cache !== null && typeof cache === 'object' && !Array.isArray(cache) ? cache : {};
+	for (const a of merged.assets) {
+		if (!Array.isArray(a.refs)) a.refs = [];
+		if (a.source !== 'imported' && a.source !== 'generated') a.source = a.runId ? 'generated' : 'imported';
+		if (typeof a.contentId !== 'string') a.contentId = '';
+		if (typeof a.groupId !== 'string') a.groupId = '';
+		if (typeof a.groupName !== 'string') a.groupName = '';
+	}
+	for (const r of merged.runs) if (!Array.isArray(r.refs)) r.refs = [];
 	return merged;
 }
 
@@ -187,4 +203,44 @@ export function setProjectsCache(state, projects) {
 		role: String(p.role ?? ''),
 		updatedAt: String(p.updatedAt ?? ''),
 	})).filter((p) => p.id !== '');
+}
+
+// --- schema v2：迁移 / 血缘 / canvasCache ---------------------------------------
+
+// v1 → v2 幂等迁移：先备份原文件（0600），再经 normalize 补全 v2 字段后原子写回。
+export async function migrateToV2() {
+	const file = getStateFile();
+	if (!existsSync(file)) return { migrated: false };
+	const raw = readFileSync(file, 'utf8');
+	let parsed;
+	try { parsed = JSON.parse(raw); } catch { throw new StoreError(`state.json 解析失败: ${file}`); }
+	if (parsed?.schemaVersion === 2) return { migrated: false };
+	const backup = `${file}.v1.bak`;
+	await mkdir(dirname(file), { recursive: true });
+	await writeFile(backup, raw, { mode: 0o600 });
+	const state = normalize(parsed);           // normalize 已做 v2 补全
+	state.schemaVersion = 2;
+	await saveState(state);
+	return { migrated: true, backup };
+}
+
+// 资产血缘：直接引用（refs）与被引用（derived）。
+export function lineageOf(state, assetId) {
+	const asset = state.assets.find((a) => a.id === assetId) ?? null;
+	if (asset === null) return { asset: null, refs: [], derived: [] };
+	const refs = (asset.refs ?? []).map((id) => state.assets.find((a) => a.id === id))
+		.filter((a) => a !== undefined);
+	const derived = state.assets.filter((a) => (a.refs ?? []).includes(assetId));
+	return { asset, refs, derived };
+}
+
+export function setCanvasCache(state, projectId, nodes) {
+	state.canvasCache[String(projectId)] = { nodes, fetchedAt: new Date().toISOString() };
+}
+
+export function getCanvasCache(state, projectId, ttlMs, now = Date.now()) {
+	const entry = state.canvasCache[String(projectId)];
+	if (entry === undefined) return null;
+	if (now - Date.parse(entry.fetchedAt) > ttlMs) return null;
+	return entry;
 }

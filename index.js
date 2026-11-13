@@ -10,7 +10,7 @@ import Schema from '@deepseek-ai/schemastery';
 import { buildTools } from './tools.js';
 import { createOrchestrator } from './orchestrator.js';
 import { installPanelWeb } from './panel.js';
-import { setPaths } from './store.js';
+import { setPaths, migrateToV2 } from './store.js';
 
 export const inject = ['tools'];
 
@@ -30,9 +30,11 @@ export const Config = Schema.object({
 	).volatile(),
 });
 
-export function apply(ctx, rowConfig) {
+export async function apply(ctx, rowConfig) {
 	const cfg = rowConfig ?? {};
 	setPaths(cfg);
+	// 启动迁移：state.json v1 → v2（幂等，先备份）；失败只记日志，不阻塞插件加载。
+	await migrateToV2().catch((e) => { try { ctx.logger?.warn?.('state 迁移失败', e?.message); } catch { /* noop */ } });
 	let jobs;
 	try { jobs = ctx.get('jobs'); } catch { jobs = undefined; }
 	// 类型防御：配置层过来的值可能不是字符串（曾导致宿主 fatal）——统一回退。
