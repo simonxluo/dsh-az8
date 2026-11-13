@@ -339,6 +339,8 @@ cli → store → skills → orchestrator → panel → tools → index → clie
 | 宿主 | dsh 0.2.2-rc.3；动工前先验证注册面（sidebarRightTabs/slots/settings.section）与 rc.3 asar 一致 |
 | 竞态修复 | host 侧单飞队列 + 轮询缓存 TTL；README 记录外部并发风险 |
 
+> 2026-11-13 注册面验证（Task 1）：对 dsh 0.2.2-rc.3 asar 计数，`sidebarRightTabs`×88、`sidebar.right.pane.tab`×206、`settings.section`×96，三个键均存在，与 client.js 注入点（L501/L508/L518）一致——**注册面兼容，无需适配**。
+
 ### 14.1 数据模型（state.json schemaVersion 2）
 
 ```jsonc
