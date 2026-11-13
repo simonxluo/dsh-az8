@@ -1,9 +1,13 @@
 /**
  * dsh-az8 — 生成编排器（docs/design.md §5 状态机 / §4.1 主链路）。
  *
- * 严格遵守 az8 CLI 契约：一次一个写操作、每个写操作等终态 Receipt、写失败绝不自动重试、
- * watch 不套循环（等待统一走 waitWorkflowRun 单窗口）。操作输入经 capabilities.detail 的
- * JSON Schema 自适应映射（design §7），映射不了的留给服务端校验并透传可读错误。
+ * 严格遵守 az8 CLI 契约：全量单飞（同一时刻至多一个 in-flight CLI 调用，读+写
+ * 同一队列，杜绝插件与面板并发用凭据导致的 refresh token 竞态）、每个写操作等
+ * 终态 Receipt、写失败绝不自动重试、auth-expired 断路（检测到 token 家族被吊销
+ * 后零 CLI 快速失败，登录后 resetAuthGate 解除）。
+ * watch 不套循环（等待统一走 waitWorkflowRun 单窗口）。操作输入经
+ * capabilities.detail 的 JSON Schema 自适应映射（design §7），映射不了的留给
+ * 服务端校验并透传可读错误。
  */
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
@@ -70,15 +74,43 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 
 	let sessionRef = null;              // { projectId, openedAt }
 	let capsCache = null;               // { at, names:Set, details:Map }
+	let creditsCache = { at: 0, value: null }; // credits TTL 缓存（settings.creditsTtlMs，每次读设置）
+	let whoamiCache = { at: 0, value: null };  // whoami TTL 缓存（同上）
 	const readSkills = new Set();       // 本会话已读技能包（必读闸门）
-	let writeQueue = Promise.resolve(); // I1：同一时刻至多一个 in-flight 写
+	let authExpired = false;            // 断路：auth-expired 后停发一切 CLI
+	const AUTH_MARK = 'can no longer be used safely';
+	let cliQueue = Promise.resolve();   // 全量单飞：同一时刻至多一个 in-flight CLI（读+写）
 	const queued = (fn) => {
-		const next = writeQueue.then(fn, fn);
-		writeQueue = next.then(() => undefined, () => undefined);
+		const next = cliQueue.then(fn, fn);
+		cliQueue = next.then(() => undefined, () => undefined);
 		return next;
 	};
 
-	const call = (args, timeoutMs) => cliRun(args, { cliBin, timeoutMs });
+	function authGate() {
+		if (authExpired) {
+			const err = new Error('az8 凭据已失效：请退出 dsh 后运行 az8 logout && az8 login，再重启 dsh');
+			err.code = 'auth-expired';
+			err.classification = 'definitive';
+			throw err;
+		}
+	}
+
+	/** 所有 CLI 调用（读+写）的唯一通道：断路检查 → 全量串行队列 → 返回前 auth 检测。 */
+	async function runCli(args, options = {}) {
+		authGate();
+		const result = await queued(() => cliRun(args, options));
+		if (String(result.stderr ?? '').includes(AUTH_MARK) || String(result.stdout ?? '').includes(AUTH_MARK)) {
+			authExpired = true;
+			log('auth-expired：refresh token 会话已被服务端吊销，断路开启（登录后 resetAuthGate）');
+			authGate(); // 本次调用也按 auth-expired 失败，不把吊销响应当成功结果
+		}
+		return result;
+	}
+
+	/** 断路解除：用户重新 az8 login 后由面板/宿主调用。 */
+	function resetAuthGate() { authExpired = false; }
+
+	const call = (args, timeoutMs) => runCli(args, { cliBin, timeoutMs });
 	const callOk = async (args, what, timeoutMs) => {
 		const result = await call(args, timeoutMs);
 		if (result.exitCode !== 0 || result.json === undefined) throw cliErr(result, what);
@@ -169,6 +201,55 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 	}
 
 	// --- 状态快照 ----------------------------------------------------------
+
+	/** credits TTL：每次现读设置（面板可改 settings.creditsTtlMs，不在构造时固化）。 */
+	function creditsTtl() {
+		const n = Number(store.loadState().settings?.creditsTtlMs);
+		return Number.isFinite(n) && n > 0 ? n : 60_000;
+	}
+
+	async function getWhoami() {
+		authGate(); // 断路期不回吐陈旧缓存
+		if (whoamiCache.value !== null && Date.now() - whoamiCache.at < creditsTtl()) return whoamiCache.value;
+		const json = await callOk(['whoami'], 'whoami', 30_000);
+		whoamiCache = { at: Date.now(), value: json };
+		return json;
+	}
+
+	async function getCredits() {
+		authGate();
+		if (creditsCache.value !== null && Date.now() - creditsCache.at < creditsTtl()) return creditsCache.value;
+		const json = await callOk(['credits'], 'credits', 30_000);
+		creditsCache = { at: Date.now(), value: json };
+		return json;
+	}
+
+	/** 活查项目列表并刷新 store 缓存（status 只读缓存；面板 refresh=projects / agent 查项目走这里）。 */
+	async function projectsList() {
+		const result = await call(['projects', 'list', '--scope', 'owned'], 30_000);
+		if (result.exitCode !== 0) throw cliErr(result, 'projects list');
+		const projects = Array.isArray(result.json?.projects) ? result.json.projects : [];
+		await store.mutate((s) => store.setProjectsCache(s, projects));
+		return projects;
+	}
+
+	/** 轮询友好：whoami/credits 走 TTL 缓存、projects 读 store 缓存——面板高频打这里不再打 CLI。 */
+	async function status() {
+		const [whoami, credits, current] = await Promise.all([
+			getWhoami(),
+			getCredits(),
+			call(['session', 'current'], 15_000),
+		]);
+		const state = store.loadState();
+		return {
+			whoami: whoami.account ?? whoami,
+			credits: credits.balances ?? [],
+			projects: state.projectsCache,
+			session: current.exitCode === 0 ? current.json ?? { active: true } : { active: false },
+			settings: state.settings,
+			authExpired: authExpired === true,
+		};
+	}
 
 	function snapshot(runId) {
 		const state = store.loadState();
@@ -432,7 +513,8 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 	}
 
 	async function generate(args) {
-		return queued(async () => {
+		// 单飞已下沉到每次 CLI 调用（runCli）；队列不可重入，这里不能再整体排队（会死锁）。
+		return (async () => {
 			const settings = store.loadState().settings;
 			const waitMs = Math.min(Math.max(Number(args.waitMs ?? settings.waitTimeoutMs), 5_000), 900_000);
 			const mode = args.mode === 'async' && jobs !== undefined ? 'async' : 'sync';
@@ -578,40 +660,21 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 				await failRun(runId, error);
 				return { ...snapshot(runId), guidance: error?.classification === 'indeterminate' ? '结果不确定，勿重试同意图；按 az8 指南 reconcile。' : '' };
 			}
-		});
+		})();
 	}
 
 	async function waitRun(runId, timeoutMs) {
-		return queued(async () => {
-			const run = snapshot(runId);
-			if (run === undefined) throw new store.StoreError(`run ${runId} 不存在`);
-			if (run.workflowRunId === '') throw new store.StoreError(`run ${runId} 还没有 workflowRunId`);
-			await ensureSession(run.projectId);
-			return finishRun(runId, { projectId: run.projectId, workflowRunId: run.workflowRunId, viewNodeId: run.viewNodeId, waitMs: Math.min(Math.max(timeoutMs ?? 180_000, 5_000), 900_000), mode: 'sync' });
-		});
-	}
-
-	async function status() {
-		const [whoami, credits, projectsJson] = await Promise.all([
-			callOk(['whoami'], 'whoami', 30_000),
-			callOk(['credits'], 'credits', 30_000),
-			call(['projects', 'list', '--scope', 'owned'], 30_000),
-		]);
-		const projects = projectsJson.exitCode === 0 && Array.isArray(projectsJson.json?.projects) ? projectsJson.json.projects : [];
-		await store.mutate((s) => store.setProjectsCache(s, projects));
-		const current = await call(['session', 'current'], 15_000);
-		return {
-			whoami: whoami.account ?? whoami,
-			credits: credits.balances ?? [],
-			projects: store.loadState().projectsCache,
-			session: current.exitCode === 0 ? current.json ?? { active: true } : { active: false },
-			settings: store.loadState().settings,
-		};
+		const run = snapshot(runId);
+		if (run === undefined) throw new store.StoreError(`run ${runId} 不存在`);
+		if (run.workflowRunId === '') throw new store.StoreError(`run ${runId} 还没有 workflowRunId`);
+		await ensureSession(run.projectId);
+		return finishRun(runId, { projectId: run.projectId, workflowRunId: run.workflowRunId, viewNodeId: run.viewNodeId, waitMs: Math.min(Math.max(timeoutMs ?? 180_000, 5_000), 900_000), mode: 'sync' });
 	}
 
 	return {
 		generate, resume: generate, waitRun, status, definitions,
 		uploadMedia, downloadOne, ensureSession, closeSession,
+		credits: getCredits, projectsList, resetAuthGate,
 		markSkillRead: (slug) => { readSkills.add(String(slug)); },
 		listSkills,
 	};

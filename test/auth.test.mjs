@@ -1,0 +1,43 @@
+/**
+ * 0.3.0 单飞/断路器单测：node test/auth.test.mjs
+ * fake runner 记录调用次序，验证并发只串行、auth-expired 快速失败。
+ */
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const dir = await mkdtemp(join(tmpdir(), 'dsh-az8-auth-'));
+process.env.DSH_AZ8_STATE = join(dir, 'state.json');
+const { createOrchestrator } = await import('../orchestrator.js');
+
+const calls = [];
+let inFlight = 0, maxInFlight = 0;
+const fakeRunner = async (args) => {
+	calls.push(args.join(' '));
+	inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+	await new Promise(r => setTimeout(r, 20));
+	inFlight--;
+	if (args[0] === 'projects') return { exitCode: 0, killed: false, classification: 'ok', stdout: '', stderr: 'The Refresh Token session can no longer be used safely. Run az8 logout, then login again.', json: null };
+	if (args[0] === 'whoami') return { exitCode: 0, killed: false, classification: 'ok', stdout: '{}', stderr: '', json: {} };
+	return { exitCode: 0, killed: false, classification: 'ok', stdout: '{}', stderr: '', json: {} };
+};
+const orch = createOrchestrator({ runner: fakeRunner, logger: { info(){} } });
+
+// 1) 并发读全部串行
+await Promise.all([orch.credits().catch(()=>{}), orch.credits().catch(()=>{}), orch.credits().catch(()=>{})]);
+assert.equal(maxInFlight, 1);
+
+// 2) auth-expired 检测 → 断路 → 后续零 CLI
+await assert.rejects(orch.projectsList(), (e) => e.code === 'auth-expired');
+const before = calls.length;
+await assert.rejects(orch.credits(), (e) => e.code === 'auth-expired');
+assert.equal(calls.length, before);            // 断路期无新调用
+
+// 3) resetAuthGate 后恢复（whoami 成功）
+orch.resetAuthGate();
+const st = await orch.status();
+assert.equal(st.authExpired, false);
+console.log('auth.test.mjs OK');
+
+await rm(dir, { recursive: true, force: true });

@@ -74,7 +74,11 @@ export function buildTools(orch) {
 				additionalProperties: false,
 			},
 			output: { schema: OBJ, render: (_a, v) => textBlock(renderStatus(v)) },
-			async execute() { return orch.status(); },
+			async execute() {
+				// status 的 projects 读缓存——agent 显式查状态时活查一次刷新（保持 0.2 行为）。
+				await orch.projectsList().catch(() => {});
+				return orch.status();
+			},
 		},
 		{
 			name: 'az8_definitions',
