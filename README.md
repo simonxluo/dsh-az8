@@ -40,11 +40,29 @@ markdown 直贴 / 技能包三级披露；云端通道严格遵守
 | `az8_media` | upload（本地文件上画布当引用/首末帧）/ download（补挂产物） |
 | `az8_skill` | 技能包 list / read / write / append（must-read 闸门） |
 
-### 面板（右侧 dock 三页签 + 设置页区块）
+### 三个入口
 
-- **运行** — 状态徽章、报价/实耗 credits、错误与恢复指引
+- **左栏入口 → 主面板页** — 左侧栏的「AZ8 生成」一行（排在插件、自动化任务之后），点开占满中栏的完整页面：
+  运行 / 资产 / 设置，页宽布局，资产网格列数自适应。收起左栏时保留图标。
+- **右侧 dock 页签** — 贴着对话看：对话里出图时不用切走页面。
+- **设置页区块** — DSH 设置里的「AZ8 生成」区块，同一份设置表单。
+
+三个入口是同一套面板组件（不复制代码），都读本机 journal。
+
+### 面板（三个入口共用）
+
+- **运行** — 状态徽章、报价/实耗 credits、错误与恢复指引；点开一条 run 进「运行详情」
+- **运行详情** — 产物缩略图 → 流程时间线（创建目标 / 规划报价 / 提交生成 / 工作流运行 /
+  产物入库，每步真实时间戳，失败的那一步标红）→ 工作流与参数 → 引用（血缘上游）→
+  中间产物。数据以本机 journal 为准，齐全时打开详情**不调 az8**；v0.2.2 之前的老 run
+  第一次打开时从画布 history 回填一次
 - **资产** — 产物网格：图片点击放大、视频可拖进度条（Range/206）、音频播放
 - **设置** — 默认项目、报价闸门、等待窗口、面板刷新间隔
+
+面板配色跟随 DSH 主题（`--dsw-alias-*` token，带兜底），明暗自动切换；界面文案跟随界面语言（中/英）。
+
+「中间产物」按血缘取：本次 Run 的 outputs 里没有入库的条目。单步工作流（如文生图）
+只有最终产物，面板会直说没有中间产物，不拿画布上的其他节点充数。
 
 ## 安装
 
@@ -76,8 +94,8 @@ dsh plugin --profile desktop add github:simonxluo/dsh-az8
 │                   │ state.json│                       │  (云端画布)     │   │
 │                   └────┬─────┘                        └────────────────┘   │
 │  ┌─────────────┐  ┌────▼──────────┐   webServer 路由                       │
-│  │  client.js  │◀─│ panel.js      │  /_dsh/dsh-az8/{state,credits,media}  │
-│  │ 右侧三页签   │  │ 面板 API+媒体  │                                       │
+│  │  client.js  │◀─│ panel.js      │  /_dsh/dsh-az8/{state,credits,         │
+│  │ 右侧三页签   │  │ 面板 API+媒体  │                   detail,cache,media} │
 │  └─────────────┘  └───────────────┘                                       │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -111,11 +129,13 @@ dsh plugin --profile desktop add github:simonxluo/dsh-az8
 
 ```bash
 npm install
-npm test   # store + orchestrator 状态机（fake CLI，不碰真 az8）
+npm test   # store + orchestrator 状态机 + panel 路由（fake CLI / 真 HTTP，不碰真 az8）
 ```
 
 测试覆盖：水位线 id、journal 裁剪、settings 校验、报价闸门 → resume、脏 config
-自动清洗、exit 2 不确定停链、plan 阻塞、running → 再等一窗口等。真机校准记录
+自动清洗、exit 2 不确定停链、plan 阻塞、running → 再等一窗口、运行详情（中间产物按
+血缘、老 run 回填、回填后零 CLI、步骤着色、余额不足提示）等 12 组，以及面板路由 6 组
+（状态码分级、Range/206、预览缓存 key 清洗、Host / 跨站校验）。真机校准记录
 （AZ8 Receipt 真实形态）在 [docs/design.md §13](docs/design.md)。
 
 ## License

@@ -10,6 +10,7 @@ import { join } from 'node:path';
 const dir = await mkdtemp(join(tmpdir(), 'dsh-az8-auth-'));
 process.env.DSH_AZ8_STATE = join(dir, 'state.json');
 const { createOrchestrator } = await import('../orchestrator.js');
+const { SERIALIZE_MAX_MS } = await import('../cli.js');
 
 const calls = [];
 let inFlight = 0, maxInFlight = 0;
@@ -38,6 +39,26 @@ assert.equal(calls.length, before);            // 断路期无新调用
 orch.resetAuthGate();
 const st = await orch.status();
 assert.equal(st.authExpired, false);
+
+// 4) 长等待不占队列：timeoutMs > SERIALIZE_MAX_MS 的调用绕过串行链，
+//    否则一次最长 15 分钟的 waitWorkflowRun 会饿死面板轮询（v0.2.2 保证，合并后保留）。
+const calls2 = [];
+let inFlight2 = 0, maxInFlight2 = 0;
+const runner2 = async (args) => {
+	calls2.push(args.join(' '));
+	inFlight2++; maxInFlight2 = Math.max(maxInFlight2, inFlight2);
+	await new Promise((r) => setTimeout(r, 20));
+	inFlight2--;
+	return { exitCode: 0, killed: false, classification: 'ok', stdout: '{}', stderr: '', json: {} };
+};
+const orch2 = createOrchestrator({ runner: runner2, logger: { info() {} } });
+const long = orch2.runCliForTest(['session', 'operation', 'waitWorkflowRun'], { timeoutMs: SERIALIZE_MAX_MS + 1 });
+const short = orch2.runCliForTest(['whoami'], { timeoutMs: 30_000 });
+await Promise.all([long, short]);
+assert.equal(maxInFlight2, 2, '长等待与短命令应可并发（长等待不占队列）');
+assert.equal(calls2.filter((c) => c === 'whoami').length, 1);
+const longOnly = await orch2.runCliForTest(['session', 'operation', 'waitWorkflowRun'], { timeoutMs: SERIALIZE_MAX_MS + 1 });
+assert.equal(longOnly.exitCode, 0);
 console.log('auth.test.mjs OK');
 
 await rm(dir, { recursive: true, force: true });

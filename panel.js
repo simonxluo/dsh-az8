@@ -2,7 +2,9 @@
  * dsh-az8 — 面板 API 与媒体路由（docs/design.md §4.2）。
  *
  * GET  /_dsh/dsh-az8/state    面板全量快照（settings + projects + runs + assets）
- * GET  /_dsh/dsh-az8/credits  活查余额（60s 缓存）
+ * GET  /_dsh/dsh-az8/credits  活查余额（5 分钟缓存；journal 齐全的 run 详情零 CLI）
+ * GET  /_dsh/dsh-az8/detail?run=r9  运行详情：流程时间线 / 工作流 / 参数 / 产物 / 中间产物（design §4.3）
+ * GET  /_dsh/dsh-az8/cache?node=&ext=  中间产物与引用的预览缓存
  * GET  /_dsh/dsh-az8/media?id=a9  产物媒体流（assetId 索引寻址，Range/206，视频可拖）
  * POST /_dsh/dsh-az8/state    { action: 'set-settings', patch }（校验走 store.settingsPatch）
  *
@@ -18,6 +20,8 @@ import * as store from './store.js';
 export const STATE_ROUTE = '/_dsh/dsh-az8/state';
 export const CREDITS_ROUTE = '/_dsh/dsh-az8/credits';
 export const MEDIA_ROUTE = '/_dsh/dsh-az8/media';
+export const DETAIL_ROUTE = '/_dsh/dsh-az8/detail';
+export const CACHE_ROUTE = '/_dsh/dsh-az8/cache';
 export const MEDIA_URL = (assetId) => `${MEDIA_ROUTE}?id=${encodeURIComponent(assetId)}`;
 
 /** 工具结果里的可贴 markdown：图片内嵌、其余给链接（dsh-comfyui 验证过的展示模式）。 */
@@ -165,6 +169,7 @@ function serveMedia(request, response, query) {
 /**
  * 路由处理器兜底：dsh-host-webserver 不捕获 handler 异常，任何 throw 都会变成
  * 宿主进程的 fatal load failure——所以每个 handler 全包 try/catch，绝不允许漏网。
+ * store.StoreError 是"请求本身不成立"（run 不存在等），回 4xx 而不是 500。
  */
 function guarded(handler) {
 	return async (request, response) => {
@@ -172,8 +177,10 @@ function guarded(handler) {
 			await handler(request, response);
 		} catch (error) {
 			try {
-				if (!response.headersSent) sendJson(response, 500, { ok: false, error: String(error?.message ?? error).split('\n', 1)[0] });
-				else response.end();
+				if (response.headersSent) { response.end(); return; }
+				const message = String(error?.message ?? error).split('\n', 1)[0];
+				const status = error instanceof store.StoreError ? (/不存在|需要|没有/.test(message) ? 404 : 400) : 500;
+				sendJson(response, status, { ok: false, error: message });
 			} catch { /* 响应已不可写 */ }
 		}
 	};
@@ -189,7 +196,8 @@ export function installPanelWeb(ctx, orch, creditsProvider) {
 				const verdict = loopVerdict(request);
 				if (verdict !== undefined) { sendJson(response, 403, { ok: false, error: verdict }); return; }
 				if (request.method !== 'GET') { response.writeHead(405, { allow: 'GET' }); response.end(); return; }
-				if (Date.now() - creditsCache.at > 60_000) {
+				// 5 分钟缓存：credits 轮询太勤会高频 spawn az8，触发 refresh token 重用检测。
+				if (Date.now() - creditsCache.at > 300_000) {
 					try {
 						const status = await creditsProvider();
 						creditsCache = { at: Date.now(), value: status };
@@ -221,6 +229,72 @@ export function installPanelWeb(ctx, orch, creditsProvider) {
 				} catch (error) {
 					if (!response.headersSent) sendJson(response, 500, { ok: false, error: String(error?.message ?? error).split('\n', 1)[0] });
 					else response.end();
+				}
+			}),
+		}));
+
+		webCtx.effect(() => webCtx.webServer.register({
+			kind: 'exact',
+			path: DETAIL_ROUTE,
+			handler: guarded(async (request, response) => {
+				const verdict = loopVerdict(request);
+				if (verdict !== undefined) { sendJson(response, 403, { ok: false, error: verdict }); return; }
+				if (request.method !== 'GET') { response.writeHead(405, { allow: 'GET' }); response.end(); return; }
+				const url = new URL(request.url ?? '/', 'http://localhost');
+				const runId = String(url.searchParams.get('run') ?? '');
+				if (runId === '') { sendJson(response, 400, { ok: false, error: 'missing ?run=<runId>' }); return; }
+				const detail = await orch.runDetail(runId);
+				// 媒体 URL 在这里补（orchestrator 不认识路由）：产物按 asset.id，引用按 assetId。
+				// 中间产物 / 画布引用的预览 URL 由 orchestrator 落 cache 时给出（item.url）。
+				const withUrl = (item) => ({ ...item, url: item.url ?? (item.assetId ? MEDIA_URL(item.assetId) : item.id ? MEDIA_URL(item.id) : '') });
+				sendJson(response, 200, {
+					...detail, ok: true,
+					assets: (detail.assets ?? []).map(withUrl),
+					inputs: (detail.inputs ?? []).map(withUrl),
+					intermediates: (detail.intermediates ?? []).map(withUrl),
+				});
+			}),
+		}));
+
+		webCtx.effect(() => webCtx.webServer.register({
+			kind: 'exact',
+			path: CACHE_ROUTE,
+			handler: guarded(async (request, response) => {
+				const verdict = loopVerdict(request);
+				if (verdict !== undefined) { sendJson(response, 403, { ok: false, error: verdict }); return; }
+				if (request.method !== 'GET' && request.method !== 'HEAD') {
+					response.writeHead(405, { allow: 'GET, HEAD' });
+					response.end();
+					return;
+				}
+				const url = new URL(request.url ?? '/', 'http://localhost');
+				// 预览缓存 key：v_<viewNodeId> / c_<coreNodeId>（orchestrator.previewCanvasNode 落盘时生成）
+				const node = String(url.searchParams.get('node') ?? '').replace(/[^a-zA-Z0-9_-]/g, '_');
+				const ext = String(url.searchParams.get('ext') ?? 'bin').replace(/[^a-zA-Z0-9]/g, '');
+				if (node === '') { sendJson(response, 400, { ok: false, error: 'missing ?node=' }); return; }
+				// 中间产物缓存按 node 名寻址，仅 cache 目录内，无穿越面。
+				const file = join(store.getCacheDir(), `${node}.${ext}`);
+				try {
+					const info = await stat(file);
+					if (info.size === 0) { response.writeHead(404, { 'cache-control': 'no-store' }); response.end(); return; }
+					const mime = ext === 'png' ? 'image/png' : ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg'
+						: ext === 'webp' ? 'image/webp' : ext === 'gif' ? 'image/gif' : ext === 'mp4' ? 'video/mp4'
+						: ext === 'webm' ? 'video/webm' : ext === 'mp3' ? 'audio/mpeg' : ext === 'wav' ? 'audio/wav'
+						: 'application/octet-stream';
+					const base = { 'content-type': mime, 'accept-ranges': 'bytes', 'cache-control': 'private, max-age=600' };
+					const range = parseRange(request.headers.range, info.size);
+					if (range === null) { response.writeHead(416, { 'content-range': `bytes */${info.size}` }); response.end(); return; }
+					if (range === undefined) {
+						response.writeHead(200, { ...base, 'content-length': info.size });
+						if (request.method === 'HEAD') { response.end(); return; }
+						createReadStream(file).pipe(response);
+						return;
+					}
+					response.writeHead(206, { ...base, 'content-length': range.end - range.start + 1, 'content-range': `bytes ${range.start}-${range.end}/${info.size}` });
+					if (request.method === 'HEAD') { response.end(); return; }
+					createReadStream(file, { start: range.start, end: range.end }).pipe(response);
+				} catch {
+					sendJson(response, 404, { ok: false, error: `no cached preview for node ${node}` });
 				}
 			}),
 		}));
