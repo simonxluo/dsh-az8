@@ -282,7 +282,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 	let authExpired = false;            // 断路：auth-expired 后停发一切 CLI
 	const AUTH_MARK = 'can no longer be used safely';
 	let cliQueue = Promise.resolve();   // 全量单飞：同一时刻至多一个 in-flight CLI（读+写）
-	const longInFlight = new Map();     // 绕行队列且绑定 session 的长等待：key → promise（切会话前要等它们落地）
+	const longInFlight = new Set();     // 绕行队列且绑定 session 的长等待 promise（切会话前要等它们落地）；Set 而非 Map：同 args 并发时不互相覆盖
 	const queued = (fn) => {
 		const next = cliQueue.then(fn, fn);
 		cliQueue = next.then(() => undefined, () => undefined);
@@ -311,14 +311,13 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 		const longWait = (options.timeoutMs ?? 60_000) > SERIALIZE_MAX_MS;
 		let result;
 		if (longWait) {
-			const key = args.join(' ');
 			// 只跟踪绑定在 session 上的长等待（session operation waitWorkflowRun）；
 			// canvas upload/download 不走 session（CLI 自带 projectId），切会话不影响它们。
 			const pending = cliRun(args, options);
 			const tracked = args[0] === 'session' && args[1] === 'operation';
 			if (tracked) {
-				longInFlight.set(key, pending);
-				pending.then(() => longInFlight.delete(key), () => longInFlight.delete(key));
+				longInFlight.add(pending);
+				pending.then(() => longInFlight.delete(pending), () => longInFlight.delete(pending));
 			}
 			result = await pending;
 		} else {
@@ -332,11 +331,30 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 		return result;
 	}
 
-	/** 等所有绕行队列的长等待落地（切 session 前用；不占队列，所以不会被自己挡住）。 */
+	/**
+	 * 等所有绕行队列的 session 长等待落地（切 session 前用；不占 cliQueue，所以不会被自己挡住）。
+	 * 分工：持会话锁的序列之间由 withSession 互斥，不会互相切会话；这里只负责唯一不持锁的长等待
+	 * ——异步 job 的观察窗（见 finishRun）：别的序列要切会话时先等它落地，不让 close 打断它。
+	 */
 	function awaitLongWaits() {
-		const pending = [...longInFlight.values()];
+		const pending = [...longInFlight];
 		return pending.length === 0 ? Promise.resolve() : Promise.allSettled(pending);
 	}
+
+	/**
+	 * 会话级互斥：把「ensureSession → 后续 session operation」整体串行，保证一个会话序列执行期间
+	 * 会话不被另一个序列切走（daemon 会话是进程级单例）。与 cliQueue 是两把锁：cliQueue 逐调用且
+	 * 不可重入，这里的序列内部照常经 runCli 入 cliQueue，不会死锁。v0.2.x 的 writeQueue 提供的就是
+	 * 这个保证，0.3.0 去掉它后跨 project 并发会交错切会话（独立 review 实测），故以独立锁的形式找回。
+	 * 持有序列：generate / waitRun / runDetail / definitions / closeSession / 异步 job 落地后的收尾。
+	 * 面板轮询（whoami/credits/projects）不需要会话，不受此锁影响。
+	 */
+	let sessionChain = Promise.resolve();
+	const withSession = (fn) => {
+		const next = sessionChain.then(fn, fn);
+		sessionChain = next.then(() => undefined, () => undefined);
+		return next;
+	};
 
 	/** 断路解除：用户重新 az8 login 后由面板/宿主调用。 */
 	function resetAuthGate() { authExpired = false; }
@@ -351,13 +369,17 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 	// --- 会话 ------------------------------------------------------------
 
 	async function ensureSession(projectId) {
+		const entered = sessionRef;
 		if (sessionRef?.projectId === projectId) {
 			const cur = await call(['session', 'current'], 15_000);
-			if (cur.exitCode === 0) return sessionRef;
+			// session current 经队列返回的这段时间里，别的调用方可能已把会话切走（TOCTOU）：
+			// 只有会话对象仍是进入时的那个才算命中快路径，否则落回慢路径重开。
+			if (cur.exitCode === 0 && sessionRef === entered) return sessionRef;
 		}
 		// 飞行中的 waitWorkflowRun 绑定在当前 session 上：此时切到别的 project 会让它
 		// 跑在错误的会话上（或被 close 打断）。先等它落地再切（不占队列，自己不会被挡）。
 		await awaitLongWaits();
+		if (sessionRef !== null && sessionRef.projectId === projectId) return sessionRef; // 等待期间别人已开好同一 project
 		if (sessionRef !== null) {
 			await call(['session', 'close'], 15_000); // best-effort
 			sessionRef = null;
@@ -368,9 +390,12 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 		return { sessionRef, opened };
 	}
 
-	async function closeSession() {
-		await call(['session', 'close'], 15_000);
-		sessionRef = null;
+	function closeSession() {
+		return withSession(async () => {
+			await awaitLongWaits(); // 不让 close 打断飞行中（异步 job）的 session 长等待
+			await call(['session', 'close'], 15_000);
+			sessionRef = null;
+		});
 	}
 
 	// --- capabilities ------------------------------------------------------
@@ -520,7 +545,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 
 	// --- 目录 / 定义 -------------------------------------------------------
 
-	async function definitions({ target, capability, search, pageSize = 20, projectId } = {}) {
+	async function definitionsInner({ target, capability, search, pageSize = 20, projectId } = {}) {
 		const state = store.loadState();
 		// 没给项目且没默认项目时复用当前已开的会话（generate 里就是这么调的）；
 		// 都没有才报错——绝不拿空字符串去 session open。
@@ -545,6 +570,8 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 		}
 		return { definitions: collected.slice(0, 60), hasMore: cursor !== null };
 	}
+	// agent 直接查目录：持会话锁（可能切会话）。持锁的内部调用方（generate/runDetail）用 definitionsInner。
+	const definitions = (args) => withSession(() => definitionsInner(args ?? {}));
 
 	// --- 媒体上传 / 下载 ------------------------------------------------------
 
@@ -760,21 +787,26 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 				label,
 				run: () => ({
 					cancel: () => { /* waitWorkflowRun 单窗口自然到期，不强制取消 */ },
+					// 观察窗本身不持会话锁（否则异步模式就没意义）；飞行中由 awaitLongWaits 保护会话不被切。
 					done: (async () => {
 						try {
 							const { run: runJson } = await waitWindow(workflowRunId, waitMs);
 							const terminal = runTerminalState(runJson);
 							if (terminal === 'succeeded') {
-								const facts = await getRunFacts(workflowRunId);
-								const assets = await resolveOutputs(runId, projectId, facts, viewNodeId);
-								const usageCredits = extractUsageCredits(facts) ?? extractUsageCredits(runJson);
-								await store.mutate((s) => store.patchRun(s, runId, {
-									status: 'succeeded', endedAt: new Date().toISOString(),
-									creditsActual: usageCredits,
-									assets: assets.map((a) => a.id),
-									facts: scrubFacts(facts),
-								}));
-								return { status: 'completed', result: `AZ8 ${runId} 生成完成，产物 ${assets.length} 个（面板「资产」页可看）` };
+								// 收尾要查 getWorkflowRun（session operation）：持会话锁，并把会话切回本 run 的 project。
+								return await withSession(async () => {
+									await ensureSession(projectId).catch(() => {});
+									const facts = await getRunFacts(workflowRunId);
+									const assets = await resolveOutputs(runId, projectId, facts, viewNodeId);
+									const usageCredits = extractUsageCredits(facts) ?? extractUsageCredits(runJson);
+									await store.mutate((s) => store.patchRun(s, runId, {
+										status: 'succeeded', endedAt: new Date().toISOString(),
+										creditsActual: usageCredits,
+										assets: assets.map((a) => a.id),
+										facts: scrubFacts(facts),
+									}));
+									return { status: 'completed', result: `AZ8 ${runId} 生成完成，产物 ${assets.length} 个（面板「资产」页可看）` };
+								});
 							}
 							if (terminal === 'failed') {
 								await store.mutate((s) => store.patchRun(s, runId, {
@@ -822,8 +854,8 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 	}
 
 	async function generate(args) {
-		// 单飞已下沉到每次 CLI 调用（runCli）；队列不可重入，这里不能再整体排队（会死锁）。
-		return (async () => {
+		// 持会话锁：整个生成序列期间会话不被别的序列切走。cliQueue 不可重入，所以用独立的 sessionChain。
+		return withSession(async () => {
 			const settings = store.loadState().settings;
 			const waitMs = Math.min(Math.max(Number(args.waitMs ?? settings.waitTimeoutMs), 5_000), 900_000);
 			const mode = args.mode === 'async' && jobs !== undefined ? 'async' : 'sync';
@@ -874,7 +906,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 
 				let definitionId = args.definitionId !== undefined ? String(args.definitionId) : '';
 				if (definitionId === '' && args.definition !== undefined && args.definition !== '') {
-					const { definitions: matches } = await definitions({ search: String(args.definition), target: args.target });
+					const { definitions: matches } = await definitionsInner({ search: String(args.definition), target: args.target });
 					const needle = String(args.definition).toLowerCase();
 					const exact = matches.filter((d) => (d.definitionId ?? d.id ?? '').toLowerCase() === needle || (d.name ?? '').toLowerCase() === needle);
 					const chosen = exact.length === 1 ? exact : matches.filter((d) => ((d.name ?? '') + (d.definitionId ?? d.id ?? '')).toLowerCase().includes(needle));
@@ -998,15 +1030,17 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 				await failRun(runId, error);
 				return { ...snapshot(runId), guidance: error?.classification === 'indeterminate' ? '结果不确定，勿重试同意图；按 az8 指南 reconcile。' : '' };
 			}
-		})();
+		});
 	}
 
 	async function waitRun(runId, timeoutMs) {
-		const run = snapshot(runId);
-		if (run === undefined) throw new store.StoreError(`run ${runId} 不存在`);
-		if (run.workflowRunId === '') throw new store.StoreError(`run ${runId} 还没有 workflowRunId`);
-		await ensureSession(run.projectId);
-		return finishRun(runId, { projectId: run.projectId, workflowRunId: run.workflowRunId, viewNodeId: run.viewNodeId, waitMs: Math.min(Math.max(timeoutMs ?? 180_000, 5_000), 900_000), mode: 'sync' });
+		return withSession(async () => {
+			const run = snapshot(runId);
+			if (run === undefined) throw new store.StoreError(`run ${runId} 不存在`);
+			if (run.workflowRunId === '') throw new store.StoreError(`run ${runId} 还没有 workflowRunId`);
+			await ensureSession(run.projectId);
+			return finishRun(runId, { projectId: run.projectId, workflowRunId: run.workflowRunId, viewNodeId: run.viewNodeId, waitMs: Math.min(Math.max(timeoutMs ?? 180_000, 5_000), 900_000), mode: 'sync' });
+		});
 	}
 
 	/**
@@ -1024,7 +1058,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 	async function definitionMetaOf(definitionId, projectId) {
 		if (definitionId === '') return null;
 		if (defMetaCache.has(definitionId)) return defMetaCache.get(definitionId);
-		const { definitions: matches } = await definitions({ search: definitionId, pageSize: 5, projectId });
+		const { definitions: matches } = await definitionsInner({ search: definitionId, pageSize: 5, projectId });
 		const exact = matches.find((d) => String(d.definitionId ?? d.id ?? '') === definitionId);
 		if (exact === undefined) return null;
 		const meta = {
@@ -1058,37 +1092,37 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 	}
 
 	async function runDetail(runId) {
-		// 不整体排队：单飞已下沉到 runCli 的逐调用队列，且该队列不可重入——
-		// 外层再包一层 queued 会与内部的 runCli 互相等待（死锁），generate/waitRun 同理。
-		let run = snapshot(runId);
-		if (run === undefined) throw new store.StoreError(`run ${runId} 不存在`);
-		// 会话按需开：journal 里什么都有的时候，一次 az8 都不调
-		let sessionReady = false;
-		let sessionError = '';
-		const needSession = async () => {
+		// 持会话锁（不是 cliQueue——那个不可重入，包了会死锁）：详情活查期间会话不被切走。
+		return withSession(async () => {
+			let run = snapshot(runId);
+			if (run === undefined) throw new store.StoreError(`run ${runId} 不存在`);
+			// 会话按需开：journal 里什么都有的时候，一次 az8 都不调
+			let sessionReady = false;
+			let sessionError = '';
+			const needSession = async () => {
 			if (sessionReady) return;
 			if (sessionError !== '') throw new Error(sessionError);
 			await ensureSession(run.projectId);
 			sessionReady = true;
-		};
-		const guard = async (fn) => {
+			};
+			const guard = async (fn) => {
 			try { await fn(); }
 			catch (error) { sessionError = sessionError || firstLine(error?.message); }
-		};
-		// 终态且已落盘 → 用 journal；否则活查
-		const terminal = JOURNAL_TERMINAL.has(run.status);
-		let facts = terminal && run.facts != null ? run.facts : null;
-		const patch = {};
-		// ① 权威事实
-		if (run.projectId !== '' && run.workflowRunId !== '' && facts === null) {
+			};
+			// 终态且已落盘 → 用 journal；否则活查
+			const terminal = JOURNAL_TERMINAL.has(run.status);
+			let facts = terminal && run.facts != null ? run.facts : null;
+			const patch = {};
+			// ① 权威事实
+			if (run.projectId !== '' && run.workflowRunId !== '' && facts === null) {
 			await guard(async () => {
 				await needSession();
 				facts = scrubFacts(await getRunFacts(run.workflowRunId));
 				if (terminal && typeof facts.status === 'string') patch.facts = facts;
 			});
-		}
-		// ② 老 run 回填：严格按 workflowRunId 匹配 history；最多试 3 次（节点被删时不无限重试）
-		if (sessionError === '' && run.projectId !== '' && run.viewNodeId !== '' && run.enriched !== true
+			}
+			// ② 老 run 回填：严格按 workflowRunId 匹配 history；最多试 3 次（节点被删时不无限重试）
+			if (sessionError === '' && run.projectId !== '' && run.viewNodeId !== '' && run.enriched !== true
 			&& (run.detail == null || Object.keys(run.timeline ?? {}).length === 0 || !Array.isArray(run.references))) {
 			const tries = (run.enrichTries ?? 0) + 1;
 			patch.enrichTries = tries;
@@ -1100,21 +1134,21 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 				if (node !== undefined) Object.assign(patch, backfillFromHistory(run, node, pickHistory(node, run)));
 				patch.enriched = true; // 节点已不在画布上也标记完成：没有可回填的东西
 			});
-		}
-		if (Object.keys(patch).length > 0) {
+			}
+			if (Object.keys(patch).length > 0) {
 			await store.mutate((s) => store.patchRun(s, runId, patch));
 			run = snapshot(runId);
-		}
-		// ③ 模型名
-		if (sessionError === '') {
+			}
+			// ③ 模型名
+			if (sessionError === '') {
 			const named = await ensureDefinitionMeta(run, needSession).catch((error) => { sessionError = sessionError || firstLine(error?.message); return run; });
 			run = named;
-		}
-		// ④ 组装
-		const state = store.loadState();
-		const view = buildRunDetail(run, facts, state);
-		// ⑤ 预览：中间产物按 coreNodeId、引用按 viewNodeId 下到 cache（≤3/≤4，磁盘已有则复用）
-		if (sessionError === '' && run.projectId !== '') {
+			}
+			// ④ 组装
+			const state = store.loadState();
+			const view = buildRunDetail(run, facts, state);
+			// ⑤ 预览：中间产物按 coreNodeId、引用按 viewNodeId 下到 cache（≤3/≤4，磁盘已有则复用）
+			if (sessionError === '' && run.projectId !== '') {
 			for (const item of view.intermediates.slice(0, 3)) {
 				let hit = null;
 				await guard(async () => { await needSession(); hit = await previewCanvasNode(run.projectId, { coreNodeId: item.coreNodeId }); });
@@ -1127,8 +1161,9 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 				await guard(async () => { await needSession(); hit = await previewCanvasNode(run.projectId, { viewNodeId: input.viewNodeId }); });
 				if (hit !== null) { input.url = hit.url; input.kind = hit.kind; }
 			}
-		}
-		return { ok: true, ...view, ...(sessionError !== '' ? { factsError: sessionError } : {}) };
+			}
+			return { ok: true, ...view, ...(sessionError !== '' ? { factsError: sessionError } : {}) };
+		});
 	}
 
 	return {
