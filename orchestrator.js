@@ -784,8 +784,10 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 			// 预热能力缓存：job 的 done 一启动就直接发 waitWorkflowRun（登记进 longInFlight），
 			// 不留"锁已释放、等待还没起飞、awaitLongWaits 是空的"的间隙让别的序列切走会话。
 			// 我们此刻还持着会话锁（generate 的 withSession 体内），这里的 caps/opDetail 走 cliQueue 即可。
-			await caps().catch(() => {});
-			if (capsCache?.names.has('waitWorkflowRun')) await opDetail('waitWorkflowRun').catch(() => {});
+			// "无间隙"依赖宿主 jobs.start **同步**调用 spec.run()（done 立即起飞；锁释放要等下面的
+			// store.mutate 落盘宏任务）。预热失败则退回冷路径（间隙变竞态，最坏 run 置 indeterminate，无写操作）。
+			await caps().catch((error) => log(`async 预热 caps 失败（退回冷路径）: ${firstLine(error?.message)}`));
+			if (capsCache?.names.has('waitWorkflowRun')) await opDetail('waitWorkflowRun').catch((error) => log(`async 预热 opDetail 失败（退回冷路径）: ${firstLine(error?.message)}`));
 			const label = `AZ8 ${runId} (${workflowRunId})`;
 			const jobId = jobs.start({
 				kind: 'az8',
