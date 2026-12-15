@@ -335,6 +335,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 	 * 等所有绕行队列的 session 长等待落地（切 session 前用；不占 cliQueue，所以不会被自己挡住）。
 	 * 分工：持会话锁的序列之间由 withSession 互斥，不会互相切会话；这里只负责唯一不持锁的长等待
 	 * ——异步 job 的观察窗（见 finishRun）：别的序列要切会话时先等它落地，不让 close 打断它。
+	 * 该等待在 jobs.start 前已预热能力缓存，done 一启动就登记，锁释放与登记之间没有间隙。
 	 */
 	function awaitLongWaits() {
 		const pending = [...longInFlight];
@@ -379,7 +380,6 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 		// 飞行中的 waitWorkflowRun 绑定在当前 session 上：此时切到别的 project 会让它
 		// 跑在错误的会话上（或被 close 打断）。先等它落地再切（不占队列，自己不会被挡）。
 		await awaitLongWaits();
-		if (sessionRef !== null && sessionRef.projectId === projectId) return sessionRef; // 等待期间别人已开好同一 project
 		if (sessionRef !== null) {
 			await call(['session', 'close'], 15_000); // best-effort
 			sessionRef = null;
@@ -781,6 +781,11 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 
 	async function finishRun(runId, { projectId, workflowRunId, viewNodeId, waitMs, mode }) {
 		if (mode === 'async' && jobs !== undefined) {
+			// 预热能力缓存：job 的 done 一启动就直接发 waitWorkflowRun（登记进 longInFlight），
+			// 不留"锁已释放、等待还没起飞、awaitLongWaits 是空的"的间隙让别的序列切走会话。
+			// 我们此刻还持着会话锁（generate 的 withSession 体内），这里的 caps/opDetail 走 cliQueue 即可。
+			await caps().catch(() => {});
+			if (capsCache?.names.has('waitWorkflowRun')) await opDetail('waitWorkflowRun').catch(() => {});
 			const label = `AZ8 ${runId} (${workflowRunId})`;
 			const jobId = jobs.start({
 				kind: 'az8',

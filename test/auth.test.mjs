@@ -134,6 +134,42 @@ const openP2 = trace6.find((e) => e.cmd === 'session open p2');
 assert.ok(wait6 && close6 && openP2, JSON.stringify(trace6.map((e) => e.cmd)));
 assert.ok(close6.start >= wait6.end, `definitions(p2) 的 session close（${close6.start}ms）必须等持锁序列的 waitWorkflowRun 落地（${wait6.end}ms）`);
 assert.ok(trace6.some((e) => (e.cmd === 'whoami' || e.cmd === 'credits') && e.start > wait6.start && e.start < wait6.end), 'status() 的 CLI 应发生在长等待飞行期间（证明未被阻塞）');
+
+// 7) 异步 job 的预飞间隙：锁在 jobs.start 后释放，但 done 要先 caps()/opDetail()（冷缓存时是 CLI 调用）
+//    才发 waitWorkflowRun。若不预热，这段间隙里 awaitLongWaits 是空的，definitions(p2) 会切走会话。
+//    修法：jobs.start 前在锁内预热能力缓存，done 一启动就登记长等待。
+const t7 = Date.now();
+const trace7 = [];
+const PLAN7 = [{ name: 'editGenerationDraft', input: { viewNodeId: 'vn-1' } }, { name: 'startGeneration', input: { viewNodeId: 'vn-1' } }];
+const runner7 = async (args) => {
+	const cmd = args[0] === 'session' && args[1] === 'operation' ? `session operation ${args[2]}` : args.slice(0, args[1] === 'open' ? 3 : 2).join(' ');
+	const entry = { cmd, start: Date.now() - t7, end: null };
+	trace7.push(entry);
+	const isWait = cmd === 'session operation waitWorkflowRun';
+	const isDetail = args[0] === 'session' && args[2] === 'capabilities.detail';
+	await new Promise((r) => setTimeout(r, isWait ? 80 : isDetail ? 80 : 3)); // detail 慢：模拟冷缓存
+	entry.end = Date.now() - t7;
+	if (args[0] === 'session' && args[2] === 'capabilities.summary') return ok6({ operations: ['createGenerationTarget', 'planGeneration', 'startGeneration', 'waitWorkflowRun', 'getWorkflowRun'].map((name) => ({ name })) });
+	if (isDetail) { const name = args.at(-1); return ok6({ name, schema: name === 'waitWorkflowRun' ? { type: 'object', properties: { workflowRunId: {}, timeoutMs: {} } } : { type: 'object', properties: {} } }); }
+	if (args[0] === 'session' && args[2] === 'workflowDefinitions.summary') return ok6({ definitions: [], pagination: { hasMore: false } });
+	if (args[0] === 'session' && args[1] === 'current') return ok6({ active: true });
+	if (cmd === 'session operation createGenerationTarget') return ok6({ outcome: 'succeeded', result: { viewNodeId: 'vn-1' } });
+	if (cmd === 'session operation planGeneration') return ok6({ outcome: 'succeeded', result: { alternatives: [], plan: { ready: true, issues: [], estimate: { credits: { total: 5, canAfford: true } }, operations: PLAN7 } } });
+	if (cmd === 'session operation startGeneration') return ok6({ outcome: 'succeeded', result: { workflowRunId: 'wr-1' } });
+	if (isWait) return ok6({ outcome: 'succeeded', result: { status: 'succeeded', usage: { credits: 5 }, outputs: [] } });
+	return ok6({});
+};
+let jobDone7;
+const orch7 = createOrchestrator({ runner: runner7, jobs: { start: (spec) => { const handle = spec.run(); jobDone7 = handle.done; return 'job-7'; } }, logger: { info() {} } });
+const gen7 = orch7.generate({ prompt: 'x', target: 'image', projectId: 'p1', maxCredits: 100, mode: 'async', waitMs: 180_000 });
+const defs7 = orch7.definitions({ projectId: 'p2' }); // 同一 tick：预飞间隙里就发起切会话
+const bg7 = await gen7;
+assert.equal(bg7.background?.jobId, 'job-7');
+await Promise.all([defs7, jobDone7]);
+const wait7 = trace7.find((e) => e.cmd === 'session operation waitWorkflowRun');
+const close7 = trace7.find((e) => e.cmd === 'session close');
+assert.ok(wait7 && close7, JSON.stringify(trace7.map((e) => e.cmd)));
+assert.ok(close7.start >= wait7.end, `异步 job 起飞后 definitions(p2) 的 session close（${close7.start}ms）必须等 waitWorkflowRun 落地（${wait7.end}ms）`);
 console.log('auth.test.mjs OK');
 
 await rm(dir, { recursive: true, force: true });

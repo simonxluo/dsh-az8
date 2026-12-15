@@ -541,7 +541,7 @@ cli → store → skills → orchestrator → panel → tools → index → clie
 | 未登录 / refresh token 失效（错误串 "can no longer be used safely"） | 归类 `auth-expired`；所有工具返回该码 + 一句指引；面板顶部黄条「az8 需要重新登录：退出 dsh 后运行 az8 login」。**绝不自动调 login** |
 | 外部进程并发使用 az8 CLI（竞态残留） | 插件单飞队列只保证自身串行；检测到 auth-expired 即停所有 CLI 调用直到下次成功 whoami |
 | login 进行中 | 面板轮询只读缓存（TTL），不触发 CLI |
-| 长等待期间切项目（`waitWorkflowRun` 飞行中另一个 generate/waitRun 要开别的 project） | 长等待不占单飞队列（否则面板轮询被饿死，v0.2.2 保证）。会话级互斥锁 `withSession`（独立于 `cliQueue`）把「ensureSession → 后续 session operation」整体串行：持锁序列 generate / waitRun / runDetail / definitions / closeSession 之间不会互相切会话；异步 job 的观察窗不持锁（否则异步无意义），飞行中由 `awaitLongWaits` 挡住要切会话的序列，落地后的收尾再持锁。面板轮询（whoami/credits/projects）不需要会话，不受锁影响。不走 session 的长调用（canvas upload/download）不计入 |
+| 长等待期间切项目（`waitWorkflowRun` 飞行中另一个 generate/waitRun 要开别的 project） | 长等待不占单飞队列（否则面板轮询被饿死，v0.2.2 保证）。会话级互斥锁 `withSession`（独立于 `cliQueue`）把「ensureSession → 后续 session operation」整体串行：持锁序列 generate / waitRun / runDetail / definitions / closeSession 之间不会互相切会话；异步 job 的观察窗不持锁（否则异步无意义），但起飞前在锁内预热 `caps()`/`opDetail('waitWorkflowRun')`，让 done 一启动就登记长等待（不留预飞间隙），飞行中由 `awaitLongWaits` 挡住要切会话的序列，落地后的收尾再持锁。面板轮询（whoami/credits/projects）不需要会话，不受锁影响。不走 session 的长调用（canvas upload/download）不计入 |
 
 **画板数据**
 | 情况 | 行为 |
