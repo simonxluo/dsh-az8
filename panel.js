@@ -307,10 +307,10 @@ export function installPanelWeb(ctx, orch, creditsProvider) {
 					const verdict = loopVerdict(request);
 					if (verdict !== undefined) { sendJson(response, 403, { ok: false, error: verdict }); return; }
 					if (request.method === 'GET') {
-						// GET 时若面板要求刷新项目缓存，带 ?refresh=projects 活查一次（走 orchestrator，失败静默用缓存）。
+						// GET 时若面板要求刷新项目缓存，带 ?refresh=projects 活查一次（status 只读缓存，活查走 projectsList）。
 						const url = new URL(request.url ?? '/', 'http://localhost');
 						if (url.searchParams.get('refresh') === 'projects') {
-							try { await orch.status(); } catch { /* 保留缓存 */ }
+							try { await orch.projectsList(); } catch { /* 保留缓存 */ }
 						}
 						sendJson(response, 200, panelSnapshot());
 						return;

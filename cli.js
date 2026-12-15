@@ -77,7 +77,7 @@ function tryParseJson(text) {
  * refresh token 触发服务端"重用检测"吊销会话（2026-11 连续三次 reauthentication-required
  * 的根因）。长等待（waitWorkflowRun 等 >2 分钟的观察窗）不占链，避免饿死面板轮询。
  */
-const SERIALIZE_MAX_MS = 120_000;
+export const SERIALIZE_MAX_MS = 120_000;
 let serialChain = Promise.resolve();
 function serialize(fn) {
 	const next = serialChain.then(fn, fn);

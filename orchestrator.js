@@ -1,15 +1,19 @@
 /**
  * dsh-az8 — 生成编排器（docs/design.md §5 状态机 / §4.1 主链路）。
  *
- * 严格遵守 az8 CLI 契约：一次一个写操作、每个写操作等终态 Receipt、写失败绝不自动重试、
- * watch 不套循环（等待统一走 waitWorkflowRun 单窗口）。操作输入经 capabilities.detail 的
- * JSON Schema 自适应映射（design §7），映射不了的留给服务端校验并透传可读错误。
+ * 严格遵守 az8 CLI 契约：全量单飞（同一时刻至多一个 in-flight CLI 调用，读+写
+ * 同一队列，杜绝插件与面板并发用凭据导致的 refresh token 竞态）、每个写操作等
+ * 终态 Receipt、写失败绝不自动重试、auth-expired 断路（检测到 token 家族被吊销
+ * 后零 CLI 快速失败，登录后 resetAuthGate 解除）。
+ * watch 不套循环（等待统一走 waitWorkflowRun 单窗口）。操作输入经
+ * capabilities.detail 的 JSON Schema 自适应映射（design §7），映射不了的留给
+ * 服务端校验并透传可读错误。
  */
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { extname, join } from 'node:path';
-import { run as defaultCliRun } from './cli.js';
+import { run as defaultCliRun, SERIALIZE_MAX_MS } from './cli.js';
 import * as store from './store.js';
 import { listSkills, mustReadGate } from './skills.js';
 
@@ -271,15 +275,49 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 
 	let sessionRef = null;              // { projectId, openedAt }
 	let capsCache = null;               // { at, names:Set, details:Map }
+	let creditsCache = { at: 0, value: null }; // credits TTL 缓存（settings.creditsTtlMs，每次读设置）
+	let whoamiCache = { at: 0, value: null };  // whoami TTL 缓存（同上）
 	const readSkills = new Set();       // 本会话已读技能包（必读闸门）
-	let writeQueue = Promise.resolve(); // I1：同一时刻至多一个 in-flight 写
+	let authExpired = false;            // 断路：auth-expired 后停发一切 CLI
+	const AUTH_MARK = 'can no longer be used safely';
+	let cliQueue = Promise.resolve();   // 全量单飞：同一时刻至多一个 in-flight CLI（读+写）
 	const queued = (fn) => {
-		const next = writeQueue.then(fn, fn);
-		writeQueue = next.then(() => undefined, () => undefined);
+		const next = cliQueue.then(fn, fn);
+		cliQueue = next.then(() => undefined, () => undefined);
 		return next;
 	};
 
-	const call = (args, timeoutMs) => cliRun(args, { cliBin, timeoutMs });
+	function authGate() {
+		if (authExpired) {
+			const err = new Error('az8 凭据已失效：请退出 dsh 后运行 az8 logout && az8 login，再重启 dsh');
+			err.code = 'auth-expired';
+			err.classification = 'definitive';
+			throw err;
+		}
+	}
+
+	/**
+	 * 所有 CLI 调用（读+写）的唯一通道：断路检查 → 全量串行队列 → 返回前 auth 检测。
+	 * 长等待（timeoutMs > SERIALIZE_MAX_MS 的观察窗，与 cli.js 同一阈值）不占队列：
+	 * 否则一次最长 15 分钟的 waitWorkflowRun 会把面板轮询（credits 缓存一过期就得打 CLI）
+	 * 饿死——这是 v0.2.2「长等待不占链」的保证，合并后必须在 orchestrator 层同样成立。
+	 */
+	async function runCli(args, options = {}) {
+		authGate();
+		const longWait = (options.timeoutMs ?? 60_000) > SERIALIZE_MAX_MS;
+		const result = await (longWait ? cliRun(args, options) : queued(() => cliRun(args, options)));
+		if (String(result.stderr ?? '').includes(AUTH_MARK) || String(result.stdout ?? '').includes(AUTH_MARK)) {
+			authExpired = true;
+			log('auth-expired：refresh token 会话已被服务端吊销，断路开启（登录后 resetAuthGate）');
+			authGate(); // 本次调用也按 auth-expired 失败，不把吊销响应当成功结果
+		}
+		return result;
+	}
+
+	/** 断路解除：用户重新 az8 login 后由面板/宿主调用。 */
+	function resetAuthGate() { authExpired = false; }
+
+	const call = (args, timeoutMs) => runCli(args, { cliBin, timeoutMs });
 	const callOk = async (args, what, timeoutMs) => {
 		const result = await call(args, timeoutMs);
 		if (result.exitCode !== 0 || result.json === undefined) throw cliErr(result, what);
@@ -370,6 +408,67 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 	}
 
 	// --- 状态快照 ----------------------------------------------------------
+
+	/** credits TTL：每次现读设置（面板可改 settings.creditsTtlMs，不在构造时固化）。 */
+	function creditsTtl() {
+		const n = Number(store.loadState().settings?.creditsTtlMs);
+		return Number.isFinite(n) && n > 0 ? n : 60_000;
+	}
+
+	async function getWhoami() {
+		authGate(); // 断路期不回吐陈旧缓存
+		if (whoamiCache.value !== null && Date.now() - whoamiCache.at < creditsTtl()) return whoamiCache.value;
+		const json = await callOk(['whoami'], 'whoami', 30_000);
+		whoamiCache = { at: Date.now(), value: json };
+		return json;
+	}
+
+	async function getCredits() {
+		authGate();
+		if (creditsCache.value !== null && Date.now() - creditsCache.at < creditsTtl()) return creditsCache.value;
+		const json = await callOk(['credits'], 'credits', 30_000);
+		creditsCache = { at: Date.now(), value: json };
+		return json;
+	}
+
+	/** 活查项目列表并刷新 store 缓存（status 只读缓存；面板 refresh=projects / agent 查项目走这里）。 */
+	async function projectsList() {
+		const result = await call(['projects', 'list', '--scope', 'owned'], 30_000);
+		if (result.exitCode !== 0) throw cliErr(result, 'projects list');
+		const projects = Array.isArray(result.json?.projects) ? result.json.projects : [];
+		await store.mutate((s) => {
+			store.setProjectsCache(s, projects);
+			// 老 run 的 projectName 可能存成了项目 id（当时缓存是空的）：拿到真名就治愈
+			//（v0.2.2 起原在 status() 里做；0.3.0 把活查挪到这里，治愈跟着活查走）。
+			for (const run of s.runs) {
+				if (run.projectId !== '' && (run.projectName === run.projectId || run.projectName === '')) {
+					const name = projects.find((p) => p.id === run.projectId)?.name ?? '';
+					if (name !== '') run.projectName = name;
+				}
+			}
+		});
+		return projects;
+	}
+
+	/** 轮询友好：whoami/credits 走 TTL 缓存、projects 读 store 缓存——面板高频打这里不再打 CLI。 */
+	// Promise.all 在这里是安全的：真正的串行在 runCli 的队列里，这里只是并发"排队"，
+	// 同一时刻仍至多一个 in-flight CLI（v0.2.2 去掉 Promise.all 是因为当时还没有这层队列）。
+	async function status() {
+		const [whoami, credits, current] = await Promise.all([
+			getWhoami(),
+			getCredits(),
+			call(['session', 'current'], 15_000),
+		]);
+		const state = store.loadState();
+		return {
+			whoami: whoami.account ?? whoami,
+			credits: credits.balances ?? [],
+			projects: state.projectsCache,
+			session: current.exitCode === 0 ? current.json ?? { active: true } : { active: false },
+			settings: state.settings,
+			authExpired: authExpired === true,
+		};
+	}
 
 	function snapshot(runId) {
 		const state = store.loadState();
@@ -693,7 +792,8 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 	}
 
 	async function generate(args) {
-		return queued(async () => {
+		// 单飞已下沉到每次 CLI 调用（runCli）；队列不可重入，这里不能再整体排队（会死锁）。
+		return (async () => {
 			const settings = store.loadState().settings;
 			const waitMs = Math.min(Math.max(Number(args.waitMs ?? settings.waitTimeoutMs), 5_000), 900_000);
 			const mode = args.mode === 'async' && jobs !== undefined ? 'async' : 'sync';
@@ -868,53 +968,15 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 				await failRun(runId, error);
 				return { ...snapshot(runId), guidance: error?.classification === 'indeterminate' ? '结果不确定，勿重试同意图；按 az8 指南 reconcile。' : '' };
 			}
-		});
+		})();
 	}
 
 	async function waitRun(runId, timeoutMs) {
-		return queued(async () => {
-			const run = snapshot(runId);
-			if (run === undefined) throw new store.StoreError(`run ${runId} 不存在`);
-			if (run.workflowRunId === '') throw new store.StoreError(`run ${runId} 还没有 workflowRunId`);
-			await ensureSession(run.projectId);
-			return finishRun(runId, { projectId: run.projectId, workflowRunId: run.workflowRunId, viewNodeId: run.viewNodeId, waitMs: Math.min(Math.max(timeoutMs ?? 180_000, 5_000), 900_000), mode: 'sync' });
-		});
-	}
-
-	// whoami 结果进程内缓存 10 分钟：面板 credits 轮询不该反复 spawn CLI
-	//（并发/高频 az8 进程会触发 refresh token 重用检测，2026-11 三次吊销的教训）。
-	let whoamiCache = { at: 0, value: null };
-	async function whoamiCached() {
-		if (whoamiCache.value !== null && Date.now() - whoamiCache.at < 10 * 60_000) return whoamiCache.value;
-		const whoami = await callOk(['whoami'], 'whoami', 30_000);
-		whoamiCache = { at: Date.now(), value: whoami };
-		return whoami;
-	}
-
-	async function status() {
-		// 串行（不是 Promise.all）：多个 az8 进程并发刷新 token 会被服务端判重用吊销。
-		const whoami = await whoamiCached();
-		const credits = await callOk(['credits'], 'credits', 30_000);
-		const projectsJson = await call(['projects', 'list', '--scope', 'owned'], 30_000);
-		const projects = projectsJson.exitCode === 0 && Array.isArray(projectsJson.json?.projects) ? projectsJson.json.projects : [];
-		await store.mutate((s) => {
-			store.setProjectsCache(s, projects);
-			// 老 run 的 projectName 可能存成了项目 id（当时缓存是空的）：拿到真名就治愈
-			for (const run of s.runs) {
-				if (run.projectId !== '' && (run.projectName === run.projectId || run.projectName === '')) {
-					const name = projects.find((p) => p.id === run.projectId)?.name ?? '';
-					if (name !== '') run.projectName = name;
-				}
-			}
-		});
-		const current = await call(['session', 'current'], 15_000);
-		return {
-			whoami: whoami.account ?? whoami,
-			credits: credits.balances ?? [],
-			projects: store.loadState().projectsCache,
-			session: current.exitCode === 0 ? current.json ?? { active: true } : { active: false },
-			settings: store.loadState().settings,
-		};
+		const run = snapshot(runId);
+		if (run === undefined) throw new store.StoreError(`run ${runId} 不存在`);
+		if (run.workflowRunId === '') throw new store.StoreError(`run ${runId} 还没有 workflowRunId`);
+		await ensureSession(run.projectId);
+		return finishRun(runId, { projectId: run.projectId, workflowRunId: run.workflowRunId, viewNodeId: run.viewNodeId, waitMs: Math.min(Math.max(timeoutMs ?? 180_000, 5_000), 900_000), mode: 'sync' });
 	}
 
 	/**
@@ -966,83 +1028,85 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 	}
 
 	async function runDetail(runId) {
-		return queued(async () => {
-			let run = snapshot(runId);
-			if (run === undefined) throw new store.StoreError(`run ${runId} 不存在`);
-			// 会话按需开：journal 里什么都有的时候，一次 az8 都不调
-			let sessionReady = false;
-			let sessionError = '';
-			const needSession = async () => {
-				if (sessionReady) return;
-				if (sessionError !== '') throw new Error(sessionError);
-				await ensureSession(run.projectId);
-				sessionReady = true;
-			};
-			const guard = async (fn) => {
-				try { await fn(); }
-				catch (error) { sessionError = sessionError || firstLine(error?.message); }
-			};
-			// 终态且已落盘 → 用 journal；否则活查
-			const terminal = JOURNAL_TERMINAL.has(run.status);
-			let facts = terminal && run.facts != null ? run.facts : null;
-			const patch = {};
-			// ① 权威事实
-			if (run.projectId !== '' && run.workflowRunId !== '' && facts === null) {
-				await guard(async () => {
-					await needSession();
-					facts = scrubFacts(await getRunFacts(run.workflowRunId));
-					if (terminal && typeof facts.status === 'string') patch.facts = facts;
-				});
+		// 不整体排队：单飞已下沉到 runCli 的逐调用队列，且该队列不可重入——
+		// 外层再包一层 queued 会与内部的 runCli 互相等待（死锁），generate/waitRun 同理。
+		let run = snapshot(runId);
+		if (run === undefined) throw new store.StoreError(`run ${runId} 不存在`);
+		// 会话按需开：journal 里什么都有的时候，一次 az8 都不调
+		let sessionReady = false;
+		let sessionError = '';
+		const needSession = async () => {
+			if (sessionReady) return;
+			if (sessionError !== '') throw new Error(sessionError);
+			await ensureSession(run.projectId);
+			sessionReady = true;
+		};
+		const guard = async (fn) => {
+			try { await fn(); }
+			catch (error) { sessionError = sessionError || firstLine(error?.message); }
+		};
+		// 终态且已落盘 → 用 journal；否则活查
+		const terminal = JOURNAL_TERMINAL.has(run.status);
+		let facts = terminal && run.facts != null ? run.facts : null;
+		const patch = {};
+		// ① 权威事实
+		if (run.projectId !== '' && run.workflowRunId !== '' && facts === null) {
+			await guard(async () => {
+				await needSession();
+				facts = scrubFacts(await getRunFacts(run.workflowRunId));
+				if (terminal && typeof facts.status === 'string') patch.facts = facts;
+			});
+		}
+		// ② 老 run 回填：严格按 workflowRunId 匹配 history；最多试 3 次（节点被删时不无限重试）
+		if (sessionError === '' && run.projectId !== '' && run.viewNodeId !== '' && run.enriched !== true
+			&& (run.detail == null || Object.keys(run.timeline ?? {}).length === 0 || !Array.isArray(run.references))) {
+			const tries = (run.enrichTries ?? 0) + 1;
+			patch.enrichTries = tries;
+			if (tries >= 3) patch.enriched = true;
+			await guard(async () => {
+				await needSession();
+				const json = await callOk(['session', 'query', 'canvas.detail', '--view-node-id', run.viewNodeId], 'canvas.detail', 30_000);
+				const node = deepScan(json, (v) => v !== null && typeof v === 'object' && v.id === run.viewNodeId)[0];
+				if (node !== undefined) Object.assign(patch, backfillFromHistory(run, node, pickHistory(node, run)));
+				patch.enriched = true; // 节点已不在画布上也标记完成：没有可回填的东西
+			});
+		}
+		if (Object.keys(patch).length > 0) {
+			await store.mutate((s) => store.patchRun(s, runId, patch));
+			run = snapshot(runId);
+		}
+		// ③ 模型名
+		if (sessionError === '') {
+			const named = await ensureDefinitionMeta(run, needSession).catch((error) => { sessionError = sessionError || firstLine(error?.message); return run; });
+			run = named;
+		}
+		// ④ 组装
+		const state = store.loadState();
+		const view = buildRunDetail(run, facts, state);
+		// ⑤ 预览：中间产物按 coreNodeId、引用按 viewNodeId 下到 cache（≤3/≤4，磁盘已有则复用）
+		if (sessionError === '' && run.projectId !== '') {
+			for (const item of view.intermediates.slice(0, 3)) {
+				let hit = null;
+				await guard(async () => { await needSession(); hit = await previewCanvasNode(run.projectId, { coreNodeId: item.coreNodeId }); });
+				if (hit !== null) { item.url = hit.url; item.kind = hit.kind; }
 			}
-			// ② 老 run 回填：严格按 workflowRunId 匹配 history；最多试 3 次（节点被删时不无限重试）
-			if (sessionError === '' && run.projectId !== '' && run.viewNodeId !== '' && run.enriched !== true
-				&& (run.detail == null || Object.keys(run.timeline ?? {}).length === 0 || !Array.isArray(run.references))) {
-				const tries = (run.enrichTries ?? 0) + 1;
-				patch.enrichTries = tries;
-				if (tries >= 3) patch.enriched = true;
-				await guard(async () => {
-					await needSession();
-					const json = await callOk(['session', 'query', 'canvas.detail', '--view-node-id', run.viewNodeId], 'canvas.detail', 30_000);
-					const node = deepScan(json, (v) => v !== null && typeof v === 'object' && v.id === run.viewNodeId)[0];
-					if (node !== undefined) Object.assign(patch, backfillFromHistory(run, node, pickHistory(node, run)));
-					patch.enriched = true; // 节点已不在画布上也标记完成：没有可回填的东西
-				});
+			for (const input of view.inputs.slice(0, 4)) {
+				const assetId = state.runs.find((r) => r.id === input.upstreamRunId)?.assets?.[0];
+				if (assetId !== undefined) { input.assetId = assetId; continue; }
+				let hit = null;
+				await guard(async () => { await needSession(); hit = await previewCanvasNode(run.projectId, { viewNodeId: input.viewNodeId }); });
+				if (hit !== null) { input.url = hit.url; input.kind = hit.kind; }
 			}
-			if (Object.keys(patch).length > 0) {
-				await store.mutate((s) => store.patchRun(s, runId, patch));
-				run = snapshot(runId);
-			}
-			// ③ 模型名
-			if (sessionError === '') {
-				const named = await ensureDefinitionMeta(run, needSession).catch((error) => { sessionError = sessionError || firstLine(error?.message); return run; });
-				run = named;
-			}
-			// ④ 组装
-			const state = store.loadState();
-			const view = buildRunDetail(run, facts, state);
-			// ⑤ 预览：中间产物按 coreNodeId、引用按 viewNodeId 下到 cache（≤3/≤4，磁盘已有则复用）
-			if (sessionError === '' && run.projectId !== '') {
-				for (const item of view.intermediates.slice(0, 3)) {
-					let hit = null;
-					await guard(async () => { await needSession(); hit = await previewCanvasNode(run.projectId, { coreNodeId: item.coreNodeId }); });
-					if (hit !== null) { item.url = hit.url; item.kind = hit.kind; }
-				}
-				for (const input of view.inputs.slice(0, 4)) {
-					const assetId = state.runs.find((r) => r.id === input.upstreamRunId)?.assets?.[0];
-					if (assetId !== undefined) { input.assetId = assetId; continue; }
-					let hit = null;
-					await guard(async () => { await needSession(); hit = await previewCanvasNode(run.projectId, { viewNodeId: input.viewNodeId }); });
-					if (hit !== null) { input.url = hit.url; input.kind = hit.kind; }
-				}
-			}
-			return { ok: true, ...view, ...(sessionError !== '' ? { factsError: sessionError } : {}) };
-		});
+		}
+		return { ok: true, ...view, ...(sessionError !== '' ? { factsError: sessionError } : {}) };
 	}
 
 	return {
 		generate, resume: generate, waitRun, status, definitions, runDetail,
 		uploadMedia, downloadOne, ensureSession, closeSession,
+		credits: getCredits, projectsList, resetAuthGate,
 		markSkillRead: (slug) => { readSkills.add(String(slug)); },
 		listSkills,
+		runCliForTest: runCli, // 仅供单测验证队列语义（长等待不占链）；业务代码勿用
 	};
 }
