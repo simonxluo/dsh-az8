@@ -1,8 +1,9 @@
 /**
  * dsh-az8 — 生成编排器（docs/design.md §5 状态机 / §4.1 主链路）。
  *
- * 严格遵守 az8 CLI 契约：全量单飞（同一时刻至多一个 in-flight CLI 调用，读+写
- * 同一队列，杜绝插件与面板并发用凭据导致的 refresh token 竞态）、每个写操作等
+ * 严格遵守 az8 CLI 契约：全量单飞（同一时刻至多一个 in-flight **短** CLI 调用，读+写
+ * 同一队列，杜绝插件与面板并发用凭据导致的 refresh token 竞态；长等待/大文件传输
+ * 绕过队列，见 runCli）、每个写操作等
  * 终态 Receipt、写失败绝不自动重试、auth-expired 断路（检测到 token 家族被吊销
  * 后零 CLI 快速失败，登录后 resetAuthGate 解除）。
  * watch 不套循环（等待统一走 waitWorkflowRun 单窗口）。操作输入经
@@ -281,6 +282,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 	let authExpired = false;            // 断路：auth-expired 后停发一切 CLI
 	const AUTH_MARK = 'can no longer be used safely';
 	let cliQueue = Promise.resolve();   // 全量单飞：同一时刻至多一个 in-flight CLI（读+写）
+	const longInFlight = new Map();     // 绕行队列且绑定 session 的长等待：key → promise（切会话前要等它们落地）
 	const queued = (fn) => {
 		const next = cliQueue.then(fn, fn);
 		cliQueue = next.then(() => undefined, () => undefined);
@@ -298,20 +300,42 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 
 	/**
 	 * 所有 CLI 调用（读+写）的唯一通道：断路检查 → 全量串行队列 → 返回前 auth 检测。
-	 * 长等待（timeoutMs > SERIALIZE_MAX_MS 的观察窗，与 cli.js 同一阈值）不占队列：
-	 * 否则一次最长 15 分钟的 waitWorkflowRun 会把面板轮询（credits 缓存一过期就得打 CLI）
-	 * 饿死——这是 v0.2.2「长等待不占链」的保证，合并后必须在 orchestrator 层同样成立。
+	 * 长等待（timeoutMs > SERIALIZE_MAX_MS，与 cli.js 同一阈值）不占队列：waitWorkflowRun
+	 * 观察窗（waitMs+60s）、canvas upload/download（600s）都属此类。否则一次最长 15 分钟
+	 * 的 waitWorkflowRun 会把面板轮询（credits 缓存一过期就得打 CLI）饿死——这是 v0.2.2
+	 * 「长等待不占链」的保证，合并后必须在 orchestrator 层同样成立。
+	 * 代价：绕行期间短命令仍可并发执行（同一时刻最多 1 短 + N 长）。
 	 */
 	async function runCli(args, options = {}) {
 		authGate();
 		const longWait = (options.timeoutMs ?? 60_000) > SERIALIZE_MAX_MS;
-		const result = await (longWait ? cliRun(args, options) : queued(() => cliRun(args, options)));
+		let result;
+		if (longWait) {
+			const key = args.join(' ');
+			// 只跟踪绑定在 session 上的长等待（session operation waitWorkflowRun）；
+			// canvas upload/download 不走 session（CLI 自带 projectId），切会话不影响它们。
+			const pending = cliRun(args, options);
+			const tracked = args[0] === 'session' && args[1] === 'operation';
+			if (tracked) {
+				longInFlight.set(key, pending);
+				pending.then(() => longInFlight.delete(key), () => longInFlight.delete(key));
+			}
+			result = await pending;
+		} else {
+			result = await queued(() => cliRun(args, options));
+		}
 		if (String(result.stderr ?? '').includes(AUTH_MARK) || String(result.stdout ?? '').includes(AUTH_MARK)) {
 			authExpired = true;
 			log('auth-expired：refresh token 会话已被服务端吊销，断路开启（登录后 resetAuthGate）');
 			authGate(); // 本次调用也按 auth-expired 失败，不把吊销响应当成功结果
 		}
 		return result;
+	}
+
+	/** 等所有绕行队列的长等待落地（切 session 前用；不占队列，所以不会被自己挡住）。 */
+	function awaitLongWaits() {
+		const pending = [...longInFlight.values()];
+		return pending.length === 0 ? Promise.resolve() : Promise.allSettled(pending);
 	}
 
 	/** 断路解除：用户重新 az8 login 后由面板/宿主调用。 */
@@ -331,6 +355,9 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 			const cur = await call(['session', 'current'], 15_000);
 			if (cur.exitCode === 0) return sessionRef;
 		}
+		// 飞行中的 waitWorkflowRun 绑定在当前 session 上：此时切到别的 project 会让它
+		// 跑在错误的会话上（或被 close 打断）。先等它落地再切（不占队列，自己不会被挡）。
+		await awaitLongWaits();
 		if (sessionRef !== null) {
 			await call(['session', 'close'], 15_000); // best-effort
 			sessionRef = null;
@@ -450,9 +477,12 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 		return projects;
 	}
 
-	/** 轮询友好：whoami/credits 走 TTL 缓存、projects 读 store 缓存——面板高频打这里不再打 CLI。 */
-	// Promise.all 在这里是安全的：真正的串行在 runCli 的队列里，这里只是并发"排队"，
-	// 同一时刻仍至多一个 in-flight CLI（v0.2.2 去掉 Promise.all 是因为当时还没有这层队列）。
+	/**
+	 * 轮询友好：whoami/credits 走 TTL 缓存、projects 只读 store 缓存（活查走 projectsList）。
+	 * 每次 status() 至多 1 次 CLI（`session current`）；TTL 到期时再多 whoami/credits 各 1 次。
+	 * Promise.all 在这里是安全的：真正的串行在 runCli 的队列里，这里只是并发"排队"，
+	 * 同一时刻仍至多一个 in-flight 短 CLI（v0.2.2 去掉 Promise.all 是因为当时还没有这层队列）。
+	 */
 	async function status() {
 		const [whoami, credits, current] = await Promise.all([
 			getWhoami(),

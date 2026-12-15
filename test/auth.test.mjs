@@ -59,6 +59,40 @@ assert.equal(maxInFlight2, 2, '长等待与短命令应可并发（长等待不�
 assert.equal(calls2.filter((c) => c === 'whoami').length, 1);
 const longOnly = await orch2.runCliForTest(['session', 'operation', 'waitWorkflowRun'], { timeoutMs: SERIALIZE_MAX_MS + 1 });
 assert.equal(longOnly.exitCode, 0);
+
+// 5) 切会话前先等飞行中的 session 长等待落地（否则 waitWorkflowRun 会跑在错误会话上 / 被 close 打断）；
+//    不走 session 的长调用（canvas download）不阻塞切会话。
+const t0 = Date.now();
+const trace = []; // { cmd, start, end }
+const runner3 = async (args) => {
+	const isWait = args[0] === 'session' && args[1] === 'operation';
+	const isDownload = args[0] === 'canvas' && args[1] === 'download';
+	const entry = { cmd: args.slice(0, args[1] === 'operation' ? 3 : 2).join(' '), start: Date.now() - t0, end: null };
+	trace.push(entry);
+	await new Promise((r) => setTimeout(r, isWait || isDownload ? 80 : 5));
+	entry.end = Date.now() - t0;
+	return { exitCode: 0, killed: false, classification: 'ok', stdout: '{}', stderr: '', json: {} };
+};
+const orch3 = createOrchestrator({ runner: runner3, logger: { info() {} } });
+await orch3.ensureSession('p1');
+const waitOp = orch3.runCliForTest(['session', 'operation', 'waitWorkflowRun'], { timeoutMs: SERIALIZE_MAX_MS + 1 });
+await new Promise((r) => setTimeout(r, 10)); // 让长等待先起飞
+const switchP2 = orch3.ensureSession('p2');
+await Promise.all([waitOp, switchP2]);
+const waitEntry = trace.find((e) => e.cmd === 'session operation waitWorkflowRun');
+const closeEntry = trace.find((e) => e.cmd === 'session close');
+assert.ok(waitEntry && closeEntry, '应有 waitWorkflowRun 与随后的 session close');
+assert.ok(closeEntry.start >= waitEntry.end, `session close（${closeEntry.start}ms）必须等 waitWorkflowRun 落地（${waitEntry.end}ms）`);
+assert.ok(trace.some((e) => e.cmd === 'session open' && e.start >= waitEntry.end), 'session open p2 必须在长等待之后');
+// 对照：canvas download 是长调用但不绑定 session，切会话不必等它
+const markBeforeDownload = trace.length;
+const download = orch3.runCliForTest(['canvas', 'download', 'p1', '--output', '/tmp/x.png'], { timeoutMs: SERIALIZE_MAX_MS + 1 });
+await new Promise((r) => setTimeout(r, 10));
+await orch3.ensureSession('p3');
+const dlEntry = trace.slice(markBeforeDownload).find((e) => e.cmd === 'canvas download');
+const close3 = trace.slice(markBeforeDownload).find((e) => e.cmd === 'session close');
+await download;
+assert.ok(dlEntry && close3 && close3.end < dlEntry.end, `切会话不应被 canvas download 阻塞（close 结束 ${close3?.end}ms，download 结束 ${dlEntry?.end}ms）`);
 console.log('auth.test.mjs OK');
 
 await rm(dir, { recursive: true, force: true });

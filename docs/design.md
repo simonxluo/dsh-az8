@@ -541,6 +541,7 @@ cli → store → skills → orchestrator → panel → tools → index → clie
 | 未登录 / refresh token 失效（错误串 "can no longer be used safely"） | 归类 `auth-expired`；所有工具返回该码 + 一句指引；面板顶部黄条「az8 需要重新登录：退出 dsh 后运行 az8 login」。**绝不自动调 login** |
 | 外部进程并发使用 az8 CLI（竞态残留） | 插件单飞队列只保证自身串行；检测到 auth-expired 即停所有 CLI 调用直到下次成功 whoami |
 | login 进行中 | 面板轮询只读缓存（TTL），不触发 CLI |
+| 长等待期间切项目（`waitWorkflowRun` 飞行中另一个 generate/waitRun 要开别的 project） | 长等待不占单飞队列（否则面板轮询被饿死，v0.2.2 保证），所以会并发；`ensureSession` 切会话前先等飞行中的 session 长等待落地（`awaitLongWaits`），不让 `session close` 打断它或让它跑在错误会话上。不走 session 的长调用（canvas upload/download）不计入 |
 
 **画板数据**
 | 情况 | 行为 |
