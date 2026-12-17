@@ -53,5 +53,13 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.18.4"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/simonxluo/dsh-az8.git"
+  },
+  "bugs": {
+    "url": "https://github.com/simonxluo/dsh-az8/issues"
+  },
+  "homepage": "https://github.com/simonxluo/dsh-az8#readme"
 }
