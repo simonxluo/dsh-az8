@@ -49,6 +49,7 @@ const UI = {
 	"tab.runs": { zh: "运行", en: "Runs" },
 	"tab.assets": { zh: "资产", en: "Assets" },
 	"tab.settings": { zh: "设置", en: "Settings" },
+	"action.close": { zh: "关闭预览", en: "Close preview" },
 	"action.refresh": { zh: "刷新", en: "Refresh" },
 	"action.save": { zh: "保存", en: "Save" },
 	"action.saved": { zh: "已保存 ✓", en: "Saved ✓" },
@@ -141,7 +142,7 @@ function statusColor(status) {
 /** 媒体元素：图片可点开大图，视频/音频直接可播。 */
 function Media({ kind, url, onOpen }) {
 	const src = url ?? "";
-	if (kind === "image") return h("img", { className: "media", src, loading: "lazy", onClick: onOpen });
+	if (kind === "image") return h("img", { className: "media", src, alt: "", loading: "lazy", decoding: "async", onClick: onOpen });
 	if (kind === "video") return h("video", { className: "media video", src, controls: true, preload: "metadata" });
 	if (kind === "audio") return h("audio", { className: "media audio", src, controls: true, preload: "metadata" });
 	return h("div", { className: "media", style: { display: "grid", placeItems: "center", color: "var(--text2)" } }, h(Glyph, { kind: "other" }));
@@ -149,8 +150,8 @@ function Media({ kind, url, onOpen }) {
 
 /** 缩略格：媒体 + 底栏（标题 / 右侧补充）。zoom=true 时图片可点开灯箱。 */
 function Tile({ kind, url, title, sub, zoom, onOpen }) {
-	return h("div", { className: "az8-asset" + (zoom ? " img" : ""), onClick: zoom ? onOpen : undefined },
-		h(Media, { kind, url, onOpen: zoom ? onOpen : undefined }),
+	return h("div", { className: "az8-asset" + (zoom ? " img" : ""), ...(zoom ? accessibleAction(onOpen) : {}) },
+		h(Media, { kind, url }),
 		h("div", { className: "bar" },
 			h(Glyph, { kind }),
 			h("b", { title }, title),
@@ -369,6 +370,13 @@ const CSS = `
  animation:az8fade .2s ease;}
 .az8-lightbox img{max-width:92vw;max-height:92vh;border-radius:12px;box-shadow:0 24px 80px rgba(0,0,0,.5);
  animation:az8zoom .22s cubic-bezier(.2,.9,.3,1.2);cursor:default;}
+.az8 .az8-head,.az8 .az8-run-meta{flex-wrap:wrap}
+.az8 .az8-chip,.az8 .az8-row,.az8 .az8-run-prompt,.az8 .az8-credits{overflow-wrap:anywhere;min-width:0;max-width:100%}
+.az8 .az8-close{display:grid;place-items:center;position:absolute;top:max(12px,env(safe-area-inset-top));right:12px;
+ width:44px;height:44px;border:1px solid #ffffff66;border-radius:50%;background:#181820d9;color:white;cursor:pointer;font-size:24px}
+.az8 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+@media(max-width:600px),(pointer:coarse){.az8 .az8-seg button,.az8 .az8-refresh{min-height:36px;min-width:36px}.az8 .az8-row input{font-size:16px}}
+@media(prefers-reduced-motion:reduce){.az8 *{animation:none!important;transition:none!important}}
 @keyframes az8fade{from{opacity:0}}
 @keyframes az8zoom{from{transform:scale(.95);opacity:.4}}
 `;
@@ -391,8 +399,13 @@ function useTheme(ref) {
 			} catch (e) { /* 保持默认 */ }
 		};
 		detect();
-		const timer = setTimeout(detect, 1500);
-		return () => { alive = false; clearTimeout(timer); };
+		const observer = new MutationObserver(detect);
+		for (let node = ref.current?.parentElement; node; node = node.parentElement) {
+			observer.observe(node, { attributeFilter: ["class", "style", "data-theme", "data-color-scheme"] });
+		}
+		const scheme = window.matchMedia("(prefers-color-scheme: dark)");
+		scheme.addEventListener("change", detect);
+		return () => { alive = false; observer.disconnect(); scheme.removeEventListener("change", detect); };
 	}, []);
 	return theme;
 }
@@ -427,6 +440,12 @@ function Glyph({ kind }) {
 		h("path", { d: "M3.4 11.2l3.1-3a1.4 1.4 0 0 1 1.9-.05L14 13", stroke: "currentColor", strokeWidth: 1.4, strokeLinejoin: "round" }));
 }
 
+function accessibleAction(onClick) {
+	return { role: "button", tabIndex: 0, onClick, onKeyDown: e => {
+		if ((e.key === "Enter" || e.key === " ") && !e.repeat) { e.preventDefault(); onClick(); }
+	} };
+}
+
 function RunCard({ run, projectName, onOpenDetail }) {
 	const meta = STATUS_META[run.status] ?? { zh: run.status, en: run.status, light: "#8E8E93", dark: "#98989D" };
 	const label = UI_LANG === "zh" ? meta.zh : meta.en;
@@ -435,7 +454,7 @@ function RunCard({ run, projectName, onOpenDetail }) {
 	if (run.creditsEstimated != null) credits.push(`≈ ${run.creditsEstimated}`);
 	if (run.creditsActual != null) credits.push(`实耗 ${run.creditsActual}`);
 	const name = run.definitionName || projectName || run.projectId || t("nav.title");
-	return h("div", { className: "az8-card az8-run", onClick: () => onOpenDetail(run.id) },
+	return h("div", { className: "az8-card az8-run", ...accessibleAction(() => onOpenDetail(run.id)) },
 		h("div", { className: "az8-run-top" },
 			h("span", { className: "az8-dot", style: { background: color, boxShadow: `0 0 0 3px color-mix(in srgb, ${color} 18%, transparent)` } }),
 			h("span", { className: "az8-run-name" }, `${name} · ${label}`),
@@ -694,47 +713,108 @@ function Az8PanelIcon({ size, active }) {
 	);
 }
 
+// One polling loop per browser tab. Ordinary reads use the local snapshot.
+// Initial load and explicit refresh can ask the host to refresh its projects.
+const surfaces = new Set();
+let feed;
+function startFeed() {
+	let timer, active, creditsRequest, nextCredits = 0;
+	const state = { snapshot: null, credits: null, spinning: false, error: "" };
+	function publish(patch) {
+		if (feed !== reader) return;
+		Object.assign(state, patch);
+		for (const notify of surfaces) notify({ ...state });
+	}
+	function pause() {
+		clearTimeout(timer);
+		active?.abort();
+		creditsRequest?.abort();
+		active = creditsRequest = null;
+	}
+	function fetchCredits() {
+		if (creditsRequest || Date.now() < nextCredits) return;
+		const controller = creditsRequest = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), 15000);
+		fetchJson(CREDITS_ROUTE, { signal: controller.signal }).then(credits => {
+			if (!controller.signal.aborted) publish({ credits });
+		}).catch(() => {}).finally(() => {
+			clearTimeout(timeout);
+			if (creditsRequest === controller) { creditsRequest = null; nextCredits = Date.now() + 60000; }
+		});
+	}
+	async function poll(manual = false) {
+		if (feed !== reader || document.hidden) return;
+		if (active && !manual) return;
+		clearTimeout(timer);
+		active?.abort();
+		const controller = active = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), 30000);
+		const refresh = manual || !state.snapshot;
+		if (refresh) publish({ spinning: true });
+		fetchCredits();
+		try {
+			const snapshot = await fetchJson(STATE_ROUTE + (refresh ? "?refresh=projects" : ""), { signal: controller.signal });
+			if (active === controller) publish({ snapshot, error: "", spinning: false });
+		} catch (e) {
+			if (active === controller) publish({ error: String(e.message ?? e), spinning: false });
+		} finally {
+			clearTimeout(timeout);
+			if (active === controller) {
+				active = null;
+				const ms = Number(state.snapshot?.settings?.panelPollMs) || 5000;
+				timer = setTimeout(poll, Math.min(Math.max(ms, 1000), 60000));
+			}
+		}
+	}
+	const visibility = () => document.hidden ? pause() : poll();
+	const reader = { state, poll, stop() {
+		document.removeEventListener("visibilitychange", visibility);
+		pause();
+	} };
+	document.addEventListener("visibilitychange", visibility);
+	return reader;
+}
+
+function Preview({ url, close }) {
+	const button = useRef(null);
+	useEffect(() => {
+		const previous = document.activeElement;
+		button.current?.focus();
+		const onKey = event => {
+			if (event.key === "Escape") close();
+			if (event.key === "Tab") { event.preventDefault(); button.current?.focus(); }
+		};
+		window.addEventListener("keydown", onKey);
+		return () => { window.removeEventListener("keydown", onKey); previous?.focus(); };
+	}, [close]);
+	return h("div", { className: "az8-lightbox", role: "dialog", "aria-modal": true, "aria-label": t("tab.assets"), onClick: close },
+		h("img", { alt: t("tab.assets"), src: url, onClick: e => e.stopPropagation() }),
+		h("button", { type: "button", ref: button, className: "az8-close", "aria-label": t("action.close"), onClick: e => { e.stopPropagation(); close(); } }, "×"));
+}
+
 function Az8Panel(props, ctx, variant = "dock") {
 	const [tab, setTab] = useState("runs");
-	const [snapshot, setSnapshot] = useState(null);
-	const [credits, setCredits] = useState(null);
-	const [error, setError] = useState("");
-	const [spinning, setSpinning] = useState(false);
+	const [{ snapshot, credits, error, spinning }, update] = useState({ snapshot: null, credits: null, error: "", spinning: false });
 	const [lightbox, setLightbox] = useState(null);
 	const [detailRunId, setDetailRunId] = useState(null);
 	const [, bump] = useState(0);
 	const rootRef = useRef(null);
 	const theme = useTheme(rootRef);
 	const styleTag = useMemo(() => h("style", { dangerouslySetInnerHTML: { __html: CSS } }), []);
-	useEffect(() => { listeners.push(bump); return () => { listeners = listeners.filter((fn) => fn !== bump); }; }, []);
+	const close = useCallback(() => setLightbox(null), []);
 	useEffect(() => {
-		const onKey = (event) => { if (event.key === "Escape") setLightbox(null); };
-		window.addEventListener("keydown", onKey);
-		return () => window.removeEventListener("keydown", onKey);
+		const redraw = () => bump(n => n + 1);
+		listeners.push(redraw);
+		surfaces.add(update);
+		if (!feed) { feed = startFeed(); feed.poll(); }
+		update({ ...feed.state });
+		return () => {
+			listeners = listeners.filter(fn => fn !== redraw);
+			surfaces.delete(update);
+			if (!surfaces.size) { feed.stop(); feed = null; }
+		};
 	}, []);
-
-	const reload = useCallback(async () => {
-		setSpinning(true);
-		try {
-			const json = await fetchJson(`${STATE_ROUTE}?refresh=projects`);
-			setSnapshot(json);
-			setError("");
-		} catch (e) { setError(String(e.message ?? e)); }
-		setSpinning(false);
-	}, []);
-	useEffect(() => { reload(); }, [reload]);
-	useEffect(() => {
-		const pollMs = snapshot?.settings?.panelPollMs ?? 5000;
-		const timer = setInterval(reload, Math.min(Math.max(pollMs, 1000), 60000));
-		return () => clearInterval(timer);
-	}, [reload, snapshot?.settings?.panelPollMs]);
-	useEffect(() => {
-		let alive = true;
-		const load = () => fetchJson(CREDITS_ROUTE).then((json) => { if (alive) setCredits(json); }).catch(() => {});
-		load();
-		const timer = setInterval(load, 60000);
-		return () => { alive = false; clearInterval(timer); };
-	}, []);
+	const reload = useCallback(() => feed?.poll(true), []);
 
 	const balance = (credits?.credits ?? [])[0];
 	const tabs = [["runs", "az8-tab-runs", t("tab.runs")], ["assets", "az8-tab-assets", t("tab.assets")], ["settings", "az8-tab-settings", t("tab.settings")]];
@@ -747,7 +827,7 @@ function Az8Panel(props, ctx, variant = "dock") {
 			balance ? h("span", { className: `az8-credits${Number(balance.availableCredits) <= 0 ? " low" : ""}`, "aria-label": "az8-credits" },
 				h("span", { className: "dot" }),
 				`${Number(balance.availableCredits ?? 0).toLocaleString()} ${t("credits.balance")}`) : null,
-			h("button", { className: `az8-refresh${spinning ? " spin" : ""}`, title: t("action.refresh"), onClick: reload }, "⟳"),
+			h("button", { className: `az8-refresh${spinning ? " spin" : ""}`, title: t("action.refresh"), "aria-label": t("action.refresh"), disabled: spinning, onClick: reload }, "⟳"),
 		),
 		h("div", { className: "az8-seg" },
 			tabs.map(([key, aria, label]) => h("button", {
@@ -762,16 +842,14 @@ function Az8Panel(props, ctx, variant = "dock") {
 			: tab === "assets" ? h(AssetsTab, { assets: snapshot?.assets ?? null, onOpen: setLightbox })
 			: h(SettingsTab, { snapshot, reload }),
 		),
-		lightbox !== null ? h("div", { className: "az8-lightbox", onClick: () => setLightbox(null) },
-			h("img", { src: lightbox.url, onClick: (e) => e.stopPropagation() }),
-		) : null,
+		lightbox !== null ? h(Preview, { url: lightbox.url, close }) : null,
 	);
 }
 
 function SettingsSection(props, ctx) {
 	return h("div", { style: { padding: "4px 0" } },
 		h("div", { style: { fontSize: 12, opacity: 0.7, marginBottom: 8 } }, t("subtitle")),
-		h(Az8Panel, props, ctx),
+		h(Az8Panel, props),
 	);
 }
 

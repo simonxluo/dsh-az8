@@ -15,7 +15,7 @@ process.env.DSH_AZ8_STATE = join(dir, 'state.json');
 process.env.DSH_AZ8_ASSETS = join(dir, 'assets');
 process.env.DSH_AZ8_SKILLS = join(dir, 'skills');
 
-const { createOrchestrator, buildRunDetail, scrubFacts, pickHistory } = await import('../orchestrator.js');
+const { createOrchestrator, buildRunDetail, scrubFacts } = await import('../orchestrator.js');
 const store = await import('../store.js');
 
 const OPS = ['createGenerationTarget', 'planGeneration', 'startGeneration', 'waitWorkflowRun', 'getWorkflowRun', 'addReference'];
@@ -43,10 +43,6 @@ function fakeRunner(script = {}) {
 		if (args[0] === 'session' && args[2] === 'workflowDefinitions.summary') {
 			const defs = script.definitions ?? [{ definitionId: 'def-1', name: 'GPT-Image-2 Pro', capability: 'text-to-image' }];
 			return { exitCode: 0, killed: false, classification: 'ok', stdout: JSON.stringify({ definitions: defs, pagination: { hasMore: false } }), stderr: '', json: { definitions: defs, pagination: { hasMore: false } } };
-		}
-		if (args[0] === 'session' && args[2] === 'canvas.detail') {
-			const canvasDetail = script.canvasDetail ?? {};
-			return { exitCode: 0, killed: false, classification: 'ok', stdout: JSON.stringify(canvasDetail), stderr: '', json: canvasDetail };
 		}
 		if (args[0] === 'session' && args[1] === 'operation') {
 			const name = args[2];
@@ -180,55 +176,45 @@ async function freshOrch(script) {
 }
 
 
-// --- 8) runDetail：老 run 从画布 history 回填，中间产物按血缘，回填后零 CLI ------------
-// 形态取自 2026-11-25 真机抓包（design §13b-6）：canvas.detail 只返回目标节点本身。
+// --- 8) Journal config and timeline stay authoritative. Missing workflow facts can be queried once.
 {
 	const FACTS = {
-		id: 'wr-old', status: 'completed', definitionId: 'def-1', definitionVersion: 38,
+		id: 'wr-detail', status: 'completed', definitionId: 'def-1', definitionVersion: 38,
 		startedAt: '2026-11-09T18:24:03.527855+08:00', endedAt: '2026-11-09T18:24:18.976441+08:00',
 		inputs: { config: ['cfg-core'], prompt: ['prompt-core'], image_url: 'https://example.com/presigned-secret' },
 		outputs: [{ coreNodeId: 'core-final', role: '', slotName: 'image_urls' }],
 		usage: { credits: { actual: 0, estimated: 6, status: 'actual' } },
 	};
-	const NODE = {
-		id: 'vn-old', type: 'resource', contentType: 'image', createdAt: 1794219658826, resolvedCoreNodeId: 'core-final',
-		history: [
-			// 同一节点上另一代生成：config 不同，必须不被选中
-			{ id: 'gen-other', definitionId: 'def-other', createdAt: 1794219000000, inputs: { slots: { config: [{ kind: 'literal', content: '{"quality":"high"}' }] } }, runtime: { instanceIds: ['wr-other'] } },
-			{
-				id: 'gen-mine', definitionId: 'def-1', createdAt: 1794219840739, updatedAt: 1794219843586,
-				inputs: { slots: { prompt: [{ kind: 'literal', content: '红猫' }], config: [{ kind: 'literal', content: '{"aspect_ratio":"1:1","quality":"low"}' }] } },
-				runtime: { expectedCost: 6, expectedDefinitionVersion: 38, instanceIds: ['wr-old'], submittedAt: 1794219843435 },
-			},
-		],
-	};
 	const script = {
 		ops: { getWorkflowRun: { outcome: 'succeeded', result: { workflowRun: FACTS } } },
 		definitions: [{ id: 'def-1', name: 'GPT-Image-2', capability: 'text-to-image', target: 'image', group: 'gpt_lmage_2', version: 38 }],
-		canvasDetail: { result: { canvas: { viewNodes: [NODE] } } },
 	};
 	const base = fakeRunner(script);
 	let cliCalls = 0;
 	const downloads = [];
-	const orch = createOrchestrator({ runner: async (args) => { cliCalls++; if (args[0] === 'canvas' && args[1] === 'download') downloads.push(args.slice(2)); return base(args); } });
+	const queries = [];
+	const orch = createOrchestrator({ runner: async (args) => { cliCalls++; queries.push(args[2]); if (args[0] === 'canvas' && args[1] === 'download') downloads.push(args.slice(2)); return base(args); } });
 	await rm(process.env.DSH_AZ8_STATE, { force: true });
 	await store.mutate((s) => {
 		store.appendRun(s, {
-			id: 'r1', projectId: 'p1', projectName: 'p1', target: 'image', prompt: '红猫',
+			projectId: 'p1', projectName: 'p1', target: 'image', prompt: '红猫',
+			timeline: { targetAt: 1794219658826, plannedAt: 1794219840739, submittedAt: 1794219843435 },
+			detail: { config: { aspect_ratio: '1:1', quality: 'low' } },
 			definitionId: 'def-1', definitionName: '', status: 'succeeded',
-			viewNodeId: 'vn-old', workflowRunId: 'wr-old', creditsEstimated: 6, creditsActual: 0,
+			viewNodeId: 'vn-detail', workflowRunId: 'wr-detail', creditsEstimated: 6, creditsActual: 0,
 			assets: ['a1'], startedAt: '2026-11-09T10:20:50.667Z', endedAt: '2026-11-09T10:33:29.852Z', error: null, confirm: null,
 		});
-		store.appendAsset(s, { id: 'a1', runId: 'r1', projectId: 'p1', kind: 'image', filename: 'r1-a1.png', mime: 'image/png', bytes: 85667, sha256: 'a554387a', viewNodeId: '', coreNodeId: 'core-final', downloadedAt: '2026-11-09T10:33:29.851Z' });
+		store.appendAsset(s, { source: 'generated', runId: 'r1', projectId: 'p1', kind: 'image', filename: 'r1-a1.png', mime: 'image/png', bytes: 85667, sha256: 'a554387a', viewNodeId: '', coreNodeId: 'core-final', downloadedAt: '2026-11-09T10:33:29.851Z' });
 	});
 
 	const first = await orch.runDetail('r1');
 	assert.deepEqual(first.intermediates, [], '唯一的 output 就是最终产物：不得再当成中间产物');
 	assert.equal(first.notes.includes('single-step'), true);
+	assert.ok(!queries.includes('canvas.detail'));
 	assert.equal(first.workflow.definitionName, 'GPT-Image-2');
 	assert.equal(first.workflow.capability, 'text-to-image');
 	assert.equal(first.workflow.definitionVersion, 38);
-	assert.deepEqual(first.config, { aspect_ratio: '1:1', quality: 'low' }, 'config 必须来自本次 run 那一代 history');
+	assert.deepEqual(first.config, { aspect_ratio: '1:1', quality: 'low' }, 'config 必须来自本次日志');
 	assert.deepEqual(first.steps.map((x) => [x.key, x.state]), [['target', 'done'], ['plan', 'done'], ['submit', 'done'], ['run', 'done'], ['assets', 'done']]);
 	assert.deepEqual(first.steps.map((x) => x.at.slice(11, 19)), ['10:20:58', '10:24:00', '10:24:03', '10:24:03', '10:33:29']);
 	assert.equal(Math.round(first.steps[3].durationMs), 15449, '工作流耗时取自 Run 事实（startedAt → endedAt）');
@@ -238,10 +224,10 @@ async function freshOrch(script) {
 	assert.equal(cliCalls > 0, true);
 
 	const saved = store.getRun(store.loadState(), 'r1');
-	assert.equal(saved.enriched, true);
+	assert.equal('enriched' in saved, false);
 	assert.equal(saved.definitionName, 'GPT-Image-2');
 	assert.deepEqual(Object.keys(saved.timeline).sort(), ['plannedAt', 'submittedAt', 'targetAt']);
-	assert.equal(saved.facts.id, 'wr-old');
+	assert.equal(saved.facts.id, 'wr-detail');
 	assert.equal(JSON.stringify(saved.facts).includes('https://'), false, '落盘的 facts 不留预签名 URL');
 
 	cliCalls = 0;
@@ -268,8 +254,8 @@ async function freshOrch(script) {
 	const orch = createOrchestrator({ runner: async (args) => { if (args[0] === 'canvas' && args[1] === 'download') downloads.push(args.slice(2)); return base(args); } });
 	await rm(process.env.DSH_AZ8_STATE, { force: true });
 	await store.mutate((s) => {
-		store.appendRun(s, { id: 'r1', projectId: 'p1', projectName: 'p1', target: 'image', prompt: 'x', definitionId: 'def-1', definitionName: 'M', status: 'succeeded', viewNodeId: 'vn-1', workflowRunId: 'wr-multi', creditsEstimated: 5, creditsActual: 5, assets: ['a1'], startedAt: '', endedAt: '', error: null, confirm: null });
-		store.appendAsset(s, { id: 'a1', runId: 'r1', projectId: 'p1', kind: 'image', filename: 'r1-a1.png', mime: 'image/png', bytes: 10, sha256: 'x', viewNodeId: '', coreNodeId: 'core-final', downloadedAt: '2026-11-20T10:01:00.000Z' });
+		store.appendRun(s, { projectId: 'p1', projectName: 'p1', target: 'image', prompt: 'x', definitionId: 'def-1', definitionName: 'M', status: 'succeeded', viewNodeId: 'vn-1', workflowRunId: 'wr-multi', creditsEstimated: 5, creditsActual: 5, assets: ['a1'], startedAt: '', endedAt: '', error: null, confirm: null });
+		store.appendAsset(s, { source: 'generated', runId: 'r1', projectId: 'p1', kind: 'image', filename: 'r1-a1.png', mime: 'image/png', bytes: 10, sha256: 'x', viewNodeId: '', coreNodeId: 'core-final', downloadedAt: '2026-11-20T10:01:00.000Z' });
 	});
 	const first = await orch.runDetail('r1');
 	assert.deepEqual(first.intermediates.map((x) => [x.coreNodeId, x.slotName, x.role]), [['core-mid', 'latent_preview', 'intermediate']]);
@@ -288,7 +274,7 @@ async function freshOrch(script) {
 // --- 10) buildRunDetail 纯函数：各状态的步骤着色 + 引用血缘 + facts 瘦身 ------------------------
 {
 	const asset = (id, coreNodeId, viewNodeId = '') => ({ id, runId: 'r9', kind: 'image', filename: `${id}.png`, mime: 'image/png', bytes: 100, coreNodeId, viewNodeId, downloadedAt: '2026-11-20T10:01:00.000Z' });
-	const base = { id: 'r9', projectId: 'p1', projectName: 'p1', target: 'image', prompt: 'p', definitionId: '', definitionName: '', status: 'succeeded', viewNodeId: 'vn-9', workflowRunId: 'wr-9', creditsEstimated: 6, creditsActual: 0, assets: ['a1'], error: null, confirm: null };
+	const base = { references: [], timeline: {}, id: 'r9', projectId: 'p1', projectName: 'p1', target: 'image', prompt: 'p', definitionId: '', definitionName: '', status: 'succeeded', viewNodeId: 'vn-9', workflowRunId: 'wr-9', creditsEstimated: 6, creditsActual: 0, assets: ['a1'], error: null, confirm: null };
 	const states = (run, facts, state) => buildRunDetail(run, facts, state).steps.map((x) => `${x.key}:${x.state}`).join(' ');
 	const good = { status: 'completed', outputs: [{ coreNodeId: 'c1' }] };
 	assert.equal(states(base, good, { runs: [base], assets: [asset('a1', 'c1')] }), 'target:done plan:done submit:done run:done assets:done');
@@ -313,10 +299,7 @@ async function freshOrch(script) {
 	assert.equal(slim.error.message, 'failed at [url]');
 	assert.equal(scrubFacts('z'.repeat(500)).length, 401);
 
-	// pickHistory 严格匹配
-	const node = { history: [{ definitionId: 'd', runtime: { instanceIds: ['wr-other'] } }] };
-	assert.equal(pickHistory(node, { workflowRunId: 'wr-9' }), undefined);
-	assert.equal(pickHistory(node, { workflowRunId: 'wr-other' }), node.history[0]);
+
 }
 
 // --- 11) 新 run：生成时就把 detail/timeline/facts 落盘，runDetail 一次 CLI 都不调 ------------------
@@ -338,6 +321,22 @@ async function freshOrch(script) {
 	assert.equal(cliCalls, 0, '新 run 的详情零 CLI');
 	assert.equal(detail.steps.at(-1).state, 'done');
 	assert.deepEqual(detail.inputs, []);
+}
+
+// Concurrent downloads allocate IDs at commit time. Reload raw state without normalization.
+{
+	const orch = await freshOrch({ ops: GOOD_OPS });
+	const assets = await Promise.all(['v1', 'v2'].map((viewNodeId) => orch.downloadOne('p1', { viewNodeId }, 'manual')));
+	assert.deepEqual(assets.map((a) => a.id).sort(), ['a1', 'a2']);
+	const run = await orch.generate({ prompt: 'test', target: 'image', projectId: 'p1', definitionId: 'def-1', maxCredits: 100, references: [{ assetId: 'a1' }] });
+	assert.equal(run.status, 'succeeded');
+	const raw = JSON.parse(await readFile(process.env.DSH_AZ8_STATE, 'utf8'));
+	assert.equal(raw.meta.idSeq.a, 3);
+	assert.equal(raw.assets[0].source, 'generated');
+	assert.deepEqual(raw.assets[0].refs, ['a1']);
+	assert.deepEqual(raw.runs[0].refs, ['a1']);
+	assert.deepEqual(raw.runs[0].assets, ['a3']);
+	assert.deepEqual(store.loadState(), raw);
 }
 
 // --- 12) 余额不足：闸门提示要说"跑不了"，而不是"同意后继续" ---------------------------------

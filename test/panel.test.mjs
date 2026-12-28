@@ -25,8 +25,8 @@ await writeFile(join(dir, 'assets', 'r1-a1.png'), PNG);
 await writeFile(join(dir, 'assets', '.cache', 'c_abc123.png'), PNG);
 await writeFile(join(dir, 'assets', '.cache', 'empty.png'), Buffer.alloc(0));
 await store.mutate((s) => {
-	store.appendRun(s, { id: 'r1', projectId: 'p1', projectName: 'P1', target: 'image', prompt: 'x', definitionId: '', definitionName: '', status: 'succeeded', viewNodeId: 'vn-1', workflowRunId: 'wr-1', assets: ['a1'], error: null, confirm: null });
-	store.appendAsset(s, { id: 'a1', runId: 'r1', projectId: 'p1', kind: 'image', filename: 'r1-a1.png', mime: 'image/png', bytes: PNG.length, viewNodeId: '', coreNodeId: 'cn-1', downloadedAt: '2026-11-20T10:01:00.000Z' });
+	store.appendRun(s, { projectId: 'p1', projectName: 'P1', target: 'image', prompt: 'x', definitionId: '', definitionName: '', status: 'succeeded', viewNodeId: 'vn-1', workflowRunId: 'wr-1', assets: ['a1'], error: null, confirm: null });
+	store.appendAsset(s, { source: 'generated', runId: 'r1', projectId: 'p1', kind: 'image', filename: 'r1-a1.png', mime: 'image/png', bytes: PNG.length, viewNodeId: '', coreNodeId: 'cn-1', downloadedAt: '2026-11-20T10:01:00.000Z' });
 });
 
 const calls = { detail: [], credits: 0 };
@@ -44,7 +44,7 @@ const orch = {
 		};
 	},
 };
-const creditsProvider = async () => { calls.credits++; return { whoami: { nickname: 'n' }, credits: [{ availableCredits: 0, payer: 'personal' }] }; };
+const creditsProvider = async () => { calls.credits++; await new Promise(r => setTimeout(r, 40)); return { whoami: { nickname: 'n' }, credits: [{ availableCredits: 0, payer: 'personal' }] }; };
 
 const routes = new Map();
 const ctx = { inject: (_names, cb) => cb({ effect: (fn) => { fn(); }, webServer: { register: (route) => { routes.set(route.path, route.handler); } } }) };
@@ -110,7 +110,8 @@ const post = (path, headers, body = '{}') => call(path, { method: 'POST', header
 
 // 3) credits：假件打一次后走缓存
 {
-	const first = await call(CREDITS_ROUTE);
+	const [first, ...peers] = await Promise.all(Array.from({length:10}, () => call(CREDITS_ROUTE)));
+	assert.ok(peers.every(r => r.status === 200));
 	const second = await call(CREDITS_ROUTE);
 	assert.equal(JSON.parse(first.text).credits[0].availableCredits, 0);
 	assert.equal(JSON.parse(second.text).credits[0].availableCredits, 0);

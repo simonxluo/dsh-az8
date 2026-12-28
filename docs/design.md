@@ -54,13 +54,15 @@
 
 ```jsonc
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "settings": {
     "defaultProjectId": "",        // 空 = 每次必须显式给 projectId
     "maxAutoCredits": 30,          // plan 报价 ≤ 此值才自动开跑；超过 → awaiting_confirm
     "waitTimeoutMs": 180000,       // sync 模式单次观察窗口
-    "panelPollMs": 5000            // 面板轮询间隔
+    "panelPollMs": 5000,           // 面板轮询间隔
+    "creditsTtlMs": 60000, "canvasCacheTtlMs": 300000
   },
+  "canvasCache": {},
   "projectsCache": [               // az8 projects list 的缓存（面板顶部选择器用）
     { "id": "e2c9…", "name": "Blank Reel", "role": "owner", "updatedAt": "…" }
   ],
@@ -83,12 +85,13 @@
       "facts": null,               // v0.2.3 终态 Run 事实瘦身快照（scrub：去 URL/凭证键/长串），详情页免打 CLI
       "timeline": {},              // v0.2.3 阶段时间 ISO：{ targetAt, plannedAt, submittedAt }
       "references": [],            // v0.2.3 plan 时解析好的引用 [{ viewNodeId, slotName? }]（血缘上游）
-      "enriched": false            // v0.2.3 老 run 是否已从画布 history 回填过（一次性）
+      "refs": []                   // 本次运行引用的本地资产编号
     }
   ],
   "assets": [                      // 下载到本地的产物索引
     {
-      "id": "a9",
+      "id": "a9", "source": "generated", "refs": [],
+      "contentId": "", "groupId": "", "groupName": "",
       "runId": "r17", "projectId": "e2c9…",
       "kind": "image",             // image|video|audio|other（按 MIME）
       "filename": "r17-a9.png",    // 落盘名：{runId}-{assetId}.{ext}
@@ -97,7 +100,7 @@
       "downloadedAt": "…"
     }
   ],
-  "meta": { "idSeq": { "r": 16, "a": 8 }, "updatedAt": "…" }
+  "meta": { "idSeq": { "r": 17, "a": 9 }, "updatedAt": "…" }
 }
 ```
 
@@ -178,11 +181,8 @@ credits 徽标: GET /credits → cli.js `az8 credits`（5 分钟缓存 + whoami 
 
 ```
 GET /detail?run=r17
-  ① facts    journal.facts（终态已落盘）‖ getWorkflowRun（老 run 活查一次后回填）
-  ② history  老 run 且缺 detail/timeline 时：canvas.detail(viewNodeId)
-              → history[] 中 runtime.instanceIds 含本次 workflowRunId 的那条（严格按 id 匹配，匹配不上不猜）
-              → inputs.slots.{prompt,config}[].content 是生成时的字面量 → 回填 detail.config / timeline
-              新 run 在生成时已落 detail/timeline/references/facts → 这一步零 CLI
+  ① facts    已保存的终态事实直接读取，尚无结果的工作流按需查询 getWorkflowRun
+  ② 参数与时间线直接来自本地日志，读取详情不会请求画布历史
   ③ name     definitionName 为空且 definitionId 已知 → workflowDefinitions.summary --workflow-search <id>
               精确命中后回填一次（进程内再缓存 30 分钟）
   ④ build    纯函数 buildRunDetail：workflow / steps / assets / inputs / outputs / intermediates / notes
@@ -365,7 +365,7 @@ login态(已配) ─ session ─ definitions ─ target ─ plan ─ ─gate─ 
 2. `test/orchestrator.test.mjs`：注入 fake cli（脚本桩），覆盖状态机全转移 + 闸门 + exit2 停链。
 3. 真机冒烟（手动，一次）：definitions → generate(image, 最便宜) → 面板资产页出现 → 对话内出图。
 4. `test/orchestrator.test.mjs` 详情用例（v0.2.3，第 8–12 组）：中间产物按血缘且排除最终产物、
-   老 run 从 history 回填 config/时间线（多代 history 严格按 workflowRunId 选）、facts 落盘后
+   校验日志中的 config 和时间线，facts 落盘后
    详情零 CLI、多输出工作流的中间产物按 coreNodeId 预览且不重复下载、步骤着色、余额不足提示。
 4b. `client.js` 结构自检（`node --check` 之外的轻量断言，`npm test` 里跑）：apply 里两条注册同名 id、
     图标组件是纯函数（只读 props.size/active）、页面组件复用 Az8Panel、CSS 花括号配对、不 require 宿主包。
@@ -488,8 +488,7 @@ cli → store → skills → orchestrator → panel → tools → index → clie
 
 - 血缘只在**写入时记录**：generate 用的引用 → `run.refs` + 各产物的 `asset.refs`。
   派生关系不落盘，读时 `assets.filter(a => a.refs?.includes(id))`。
-- 迁移 v1→v2：字段缺省补默认，`refs: []`、`source` 按有无 runId 推断，canvasCache 置空。
-  不伪造历史血缘。迁移幂等（重复跑无害），迁移前整文件备份 `state.json.v1.bak`。
+- 运行时只读写完整的 v2 数据。旧版、损坏记录和异常编号都会阻止写入。
 
 ### 14.2 模块改动
 
@@ -499,7 +498,7 @@ cli → store → skills → orchestrator → panel → tools → index → clie
 | tools.js | 新增 `az8_canvas`；删 `az8_media`；`az8_generate` 返回值附 refs 摘要 |
 | panel.js | 新增 `/_dsh/dsh-az8/canvas` 路由（项目快照，读 canvasCache+按需刷新）；媒体路由不变 |
 | client.js | 四页签：画板/资产/运行/设置；血缘抽屉；deep link |
-| store.js | schema v2 迁移；血缘反查辅助 `lineageOf(assetId)` |
+| store.js | schema v2 校验；血缘反查辅助 `lineageOf(assetId)` |
 
 ### 14.3 `az8_canvas` 工具契约
 
@@ -560,7 +559,7 @@ cli → store → skills → orchestrator → panel → tools → index → clie
 | 参考图节点已在画板删除（本地 journal 仍在） | 正常显示，徽章「画板已移除」 |
 | 一图多 run / 一 run 多图 | refs 天然多对多；链 UI 按时间排序 |
 | run 失败但有部分产物 | 产物照常入 journal；run.status=failed 不影响血缘 |
-| v1 旧数据 | refs 空 → 链显示「—」，不推断 |
+| 不支持的文件版本 | 拒绝读写，原文件保持不变 |
 | 手动 upload（无 run） | runId=null、refs=[]，链只有自身 |
 
 **写操作 / CLI**
@@ -584,7 +583,7 @@ cli → store → skills → orchestrator → panel → tools → index → clie
 ### 14.6 测试计划（先于实现写完）
 
 **单测（fixture 驱动，零真实 API）**
-- store：v1→v2 迁移（干净/脏数据/重复迁移幂等/备份生成）；lineageOf 反查（多代链/断链/多对多）
+- store：版本校验、损坏文件保护；lineageOf 反查（多代链/断链/多对多）
 - 画板数据整理：嵌套 group 展平 / 孤儿归未分组 / binding 非 ready / 未知 contentType / 500 节点大 fixture 性能
 - 错误分类：auth-expired 串识别；CLI exit code → 分类映射
 - az8_canvas 契约：每动作 → 期望 CLI 命令行（字符串断言）；confirm 缺失拦截；Receipt 超时→indeterminate
@@ -596,10 +595,10 @@ cli → store → skills → orchestrator → panel → tools → index → clie
 3. 生成链路：引用图上传 → generate → 血缘链两端可见（画板浮层 + 资产抽屉 + 运行详情）
 4. az8_canvas：createNote/rename/group 在 studio 网页可见；deleteNode 无 confirm 被拒、有 confirm 生效且可 undo
 5. 竞态回归：dsh 运行中连续手动 az8 projects list ×10 → 插件功能不崩（允许外部报错）
-6. v1 状态文件启动 → 迁移成功且旧资产/运行全在
+6. 使用 v1 文件验证拒绝读写，原文件保持不变
 
 ### 14.7 实现顺序
 
-1. store v2 + 迁移 + 单测 → 2. orchestrator 单飞队列/TTL + 单测 → 3. az8_canvas 工具 + 契约测
+1. store v2 + 校验 + 单测 → 2. orchestrator 单飞队列/TTL + 单测 → 3. az8_canvas 工具 + 契约测
 → 4. panel canvas 路由 + client 四页签/血缘 UI → 5. 更名 + locale → 6. 真机冒烟全清单 →
 7. 回写 §14.3 操作名与 §14.4 deep link 实测结论 → 8. 发版 0.3.0（minor bump）

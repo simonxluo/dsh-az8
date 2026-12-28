@@ -10,7 +10,7 @@
  * capabilities.detail 的 JSON Schema 自适应映射（design §7），映射不了的留给
  * 服务端校验并透传可读错误。
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { extname, join } from 'node:path';
@@ -119,60 +119,11 @@ const toIso = (value) => {
 };
 
 /**
- * 画布目标节点 history[] 里属于本次 run 的那一条：严格按 runtime.instanceIds 匹配，
- * 匹配不上返回 undefined——节点上可能有多代生成，按时间猜会张冠李戴。
- */
-export function pickHistory(node, run) {
-	const history = Array.isArray(node?.history) ? node.history : [];
-	if (run.workflowRunId === '') return undefined;
-	return history.find((entry) => Array.isArray(entry?.runtime?.instanceIds) && entry.runtime.instanceIds.includes(run.workflowRunId));
-}
-
-/**
- * 老 run（v0.2.2 之前生成，journal 里没有 detail/timeline）从画布 history 回填。
- * 只补缺失字段，不覆盖已有；返回可直接进 patchRun 的对象。
- */
-export function backfillFromHistory(run, node, entry) {
-	const patch = { timeline: { ...(run.timeline ?? {}) } };
-	if ((run.timeline?.targetAt ?? '') === '' && toIso(node?.createdAt) !== '') patch.timeline.targetAt = toIso(node.createdAt);
-	if (entry === undefined) return patch;
-	const definitionId = String(entry.definitionId ?? run.definitionId ?? '');
-	if (run.definitionId === '' && definitionId !== '') patch.definitionId = definitionId;
-	if ((run.timeline?.plannedAt ?? '') === '') patch.timeline.plannedAt = toIso(entry.createdAt);
-	if ((run.timeline?.submittedAt ?? '') === '') patch.timeline.submittedAt = toIso(entry.runtime?.submittedAt ?? entry.updatedAt);
-	const slots = entry.inputs?.slots ?? {};
-	const literal = (name) => (Array.isArray(slots[name]) ? slots[name] : []).find((x) => x?.kind === 'literal' && typeof x.content === 'string')?.content;
-	if (Object.keys(run.detail?.config ?? {}).length === 0) {
-		let config = {};
-		try {
-			const parsed = JSON.parse(literal('config') ?? '');
-			if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) config = parsed;
-		} catch { /* config 字面量不是 JSON 对象就留空 */ }
-		patch.detail = { ...(run.detail ?? {}), config, configFields: run.detail?.configFields ?? [] };
-	}
-	// 引用槽的真机形态还没校准（§13b-8）：只认非字面量且带 viewNodeId 类字段的条目，认不出就留空。
-	if (!Array.isArray(run.references)) {
-		const refs = [];
-		for (const [slot, items] of Object.entries(slots)) {
-			if (!Array.isArray(items)) continue;
-			for (const item of items) {
-				if (item?.kind === 'literal') continue;
-				const viewNodeId = String(item?.viewNodeId ?? item?.referenceViewNodeId ?? '');
-				if (viewNodeId === '' || refs.some((r) => r.viewNodeId === viewNodeId)) continue;
-				refs.push({ viewNodeId, slotName: String(item?.slotName ?? slot) });
-			}
-		}
-		patch.references = refs;
-	}
-	return patch;
-}
-
-/**
  * 运行详情组装（纯函数，单测直接覆盖）：journal run + 权威 facts + 全量 state（串血缘）
  * → 面板 JSON。不碰 CLI、不碰磁盘；预览 URL 由 orchestrator/panel 补。
  */
 export function buildRunDetail(run, facts, state = { runs: [], assets: [] }) {
-	const assets = (run.assets ?? []).map((id) => state.assets.find((a) => a.id === id)).filter(Boolean);
+	const assets = run.assets.map((id) => state.assets.find((a) => a.id === id)).filter(Boolean);
 	const assetByCore = new Map(assets.map((a) => [a.coreNodeId, a]));
 	const outputs = Array.isArray(facts?.outputs) ? facts.outputs : [];
 	const seenCore = new Set();
@@ -201,7 +152,7 @@ export function buildRunDetail(run, facts, state = { runs: [], assets: [] }) {
 	// 引用（血缘上游）：引用的 viewNode 若是更早一条 run 的生成目标，标出 upstreamRunId
 	const runByTarget = new Map(state.runs.filter((r) => typeof r.viewNodeId === 'string' && r.viewNodeId !== '').map((r) => [r.viewNodeId, r]));
 	const inputs = [];
-	for (const ref of Array.isArray(run.references) ? run.references : []) {
+	for (const ref of run.references) {
 		const viewNodeId = String(ref?.viewNodeId ?? '');
 		if (viewNodeId === '' || inputs.some((x) => x.viewNodeId === viewNodeId)) continue;
 		inputs.push({ viewNodeId, slotName: String(ref?.slotName ?? ''), upstreamRunId: runByTarget.get(viewNodeId)?.id ?? '', assetId: '' });
@@ -229,7 +180,7 @@ export function buildRunDetail(run, facts, state = { runs: [], assets: [] }) {
 				: ACTIVE_STEP[run.status] === key ? 'active' : 'skipped';
 		} else states[key] = 'skipped';
 	}
-	const tl = run.timeline ?? {};
+	const tl = run.timeline;
 	const durationMs = toMs(facts?.endedAt ?? facts?.updatedAt) - toMs(facts?.startedAt ?? facts?.createdAt);
 	const bytes = assets.reduce((sum, a) => sum + (Number(a.bytes) || 0), 0);
 	const lastDownload = assets.map((a) => a.downloadedAt).filter(Boolean).sort().at(-1);
@@ -463,8 +414,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 
 	/** credits TTL：每次现读设置（面板可改 settings.creditsTtlMs，不在构造时固化）。 */
 	function creditsTtl() {
-		const n = Number(store.loadState().settings?.creditsTtlMs);
-		return Number.isFinite(n) && n > 0 ? n : 60_000;
+		return store.loadState().settings.creditsTtlMs;
 	}
 
 	async function getWhoami() {
@@ -549,7 +499,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 		const state = store.loadState();
 		// 没给项目且没默认项目时复用当前已开的会话（generate 里就是这么调的）；
 		// 都没有才报错——绝不拿空字符串去 session open。
-		const sessionProject = String(projectId ?? state.settings.defaultProjectId ?? '');
+		const sessionProject = String(projectId ?? state.settings.defaultProjectId);
 		if (sessionProject !== '') await ensureSession(sessionProject);
 		else if (sessionRef === null) throw new store.StoreError('查工作流目录需要 projectId（或先在设置里填默认项目）');
 		const args = ['session', 'query', 'workflowDefinitions.summary'];
@@ -590,37 +540,44 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 	}
 
 	async function downloadOne(projectId, ref, runId, kindHint) {
-		const state = store.loadState();
-		const assetId = store.nextAssetId(state);
+		if (runId !== 'manual' && !snapshot(runId)) throw new store.StoreError('运行记录不存在');
 		const dir = store.getAssetsDir();
 		await mkdir(dir, { recursive: true });
-		const tmp = join(dir, `.tmp-${assetId}-${Date.now()}`);
+		const tmp = join(dir, `.tmp-${randomUUID()}`);
 		const args = ['canvas', 'download', projectId];
 		if (ref.viewNodeId !== undefined) args.push('--view-node-id', ref.viewNodeId);
 		else if (ref.coreNodeId !== undefined) args.push('--core-node-id', ref.coreNodeId);
 		else throw Object.assign(new Error('download 需要 viewNodeId 或 coreNodeId'), { classification: 'definitive' });
 		args.push('--output', tmp);
-		const result = await call(args, 600_000);
-		if (result.exitCode !== 0) throw cliErr(result, 'canvas download');
-		const info = result.json ?? {};
-		// 真机 Receipt（az8.canvas.media-download.v1）：{ file: { bytes, contentType, detectedExtension, path, checksum }, … }
-		const file = info.file ?? {};
-		const mime = String(file.contentType ?? file.detectedMediaType ?? info.mime ?? '');
-		const kind = mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video' : mime.startsWith('audio/') ? 'audio' : (String(info.media?.mediaType ?? '').includes('image') ? 'image' : (kindHint ?? 'other'));
-		const detected = String(file.detectedExtension ?? '').replace(/^\./, '');
-		const ext = detected !== '' ? `.${detected}` : extname(String(file.path ?? tmp)) || (mime.split('/')[1] ? `.${mime.split('/')[1].split(';')[0]}` : '.bin');
-		const filename = `${runId}-${assetId}${ext}`;
-		const finalPath = join(dir, filename);
-		await rename(tmp, finalPath);
-		const asset = {
-			id: assetId, runId, projectId,
-			slotName: String(ref.slotName ?? ''), role: String(ref.role ?? ''),
-			kind, filename, mime, bytes: Number(file.bytes ?? info.bytes ?? 0), sha256: String(file.checksum?.hex ?? info.sha256 ?? ''),
-			viewNodeId: String(ref.viewNodeId ?? ''), coreNodeId: String(ref.coreNodeId ?? info.media?.coreNodeId ?? ''),
-			downloadedAt: new Date().toISOString(),
-		};
-		await store.mutate((s) => { store.appendAsset(s, asset); });
-		return asset;
+		try {
+			const result = await call(args, 600_000);
+			if (result.exitCode !== 0) throw cliErr(result, 'canvas download');
+			const info = result.json ?? {};
+			// 真机 Receipt（az8.canvas.media-download.v1）：{ file: { bytes, contentType, detectedExtension, path, checksum }, … }
+			const file = info.file ?? {};
+			const mime = String(file.contentType ?? file.detectedMediaType ?? info.mime ?? '');
+			const kind = mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video' : mime.startsWith('audio/') ? 'audio' : (String(info.media?.mediaType ?? '').includes('image') ? 'image' : (kindHint ?? 'other'));
+			const detected = String(file.detectedExtension ?? '').replace(/^\./, '');
+			const ext = detected !== '' ? `.${detected}` : extname(String(file.path ?? tmp)) || (mime.split('/')[1] ? `.${mime.split('/')[1].split(';')[0]}` : '.bin');
+			// Allocate the ID after the download, inside the same transaction as the index entry.
+			return await store.mutate(async (state) => {
+				const run = store.getRun(state, runId);
+				if (runId !== 'manual' && !run) throw new store.StoreError('运行记录不存在');
+				const asset = store.appendAsset(state, {
+					runId, projectId, source: run ? 'generated' : 'imported', refs: run ? [...run.refs] : [],
+					slotName: String(ref.slotName ?? ''), role: String(ref.role ?? ''),
+					kind, mime, bytes: Number(file.bytes ?? info.bytes ?? 0), sha256: String(file.checksum?.hex ?? info.sha256 ?? ''),
+					viewNodeId: String(ref.viewNodeId ?? ''), coreNodeId: String(ref.coreNodeId ?? info.media?.coreNodeId ?? ''),
+					downloadedAt: new Date().toISOString(),
+				});
+				asset.filename = `${runId}-${asset.id}${/^\.[a-z0-9]+$/i.test(ext) ? ext : '.bin'}`;
+				await rename(tmp, join(dir, asset.filename));
+				if (run) run.assets.push(asset.id);
+				return asset;
+			});
+		} finally {
+			await rm(tmp, { force: true });
+		}
 	}
 
 	/** 终态后的权威 Run 事实（getWorkflowRun 是读操作，经 operation 形态调用）。 */
@@ -696,6 +653,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 
 	async function resolveReferences(runId, projectId, references) {
 		const refs = [];
+		const assetIds = new Set();
 		for (const ref of references ?? []) {
 			if (typeof ref.viewNodeId === 'string' && ref.viewNodeId !== '') {
 				refs.push({ viewNodeId: ref.viewNodeId, ...(ref.slotName ? { slotName: ref.slotName } : {}) });
@@ -704,6 +662,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 			if (typeof ref.assetId === 'string' && ref.assetId !== '') {
 				const asset = store.getAsset(store.loadState(), ref.assetId);
 				if (asset === undefined || asset.viewNodeId === '') throw Object.assign(new Error(`资产 ${ref.assetId} 没有可用的 viewNodeId`), { classification: 'definitive' });
+				assetIds.add(asset.id);
 				refs.push({ viewNodeId: asset.viewNodeId, ...(ref.slotName ? { slotName: ref.slotName } : {}) });
 				continue;
 			}
@@ -716,7 +675,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 			}
 			throw Object.assign(new Error('reference 需要 viewNodeId / assetId / path 之一'), { classification: 'definitive' });
 		}
-		return refs;
+		return { refs, assetIds: [...assetIds] };
 	}
 
 	async function executePlanOps(runId, planOps) {
@@ -809,7 +768,6 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 									await store.mutate((s) => store.patchRun(s, runId, {
 										status: 'succeeded', endedAt: new Date().toISOString(),
 										creditsActual: usageCredits,
-										assets: assets.map((a) => a.id),
 										facts: scrubFacts(facts),
 									}));
 									return { status: 'completed', result: `AZ8 ${runId} 生成完成，产物 ${assets.length} 个（面板「资产」页可看）` };
@@ -844,7 +802,6 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 			await store.mutate((s) => store.patchRun(s, runId, {
 				status: 'succeeded', endedAt: new Date().toISOString(),
 				creditsActual: usageCredits,
-				assets: assets.map((a) => a.id),
 				facts: scrubFacts(facts),
 			}));
 			return { ...snapshot(runId), assets, via, note: assets.length === 0 ? 'Run 成功但没解析到可下载产物：用 az8_media 手动下载（先 az8_runs get 看 run 事实）' : '' };
@@ -876,13 +833,12 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 				const planOps = existing.confirm?.planOps ?? [];
 				const { workflowRunId } = await executePlanOps(existing.id, planOps);
 				if (workflowRunId === '') throw Object.assign(new Error('plan.operations 执行完但没拿到 workflowRunId'), { classification: 'indeterminate' });
-				await store.mutate((s) => store.patchRun(s, existing.id, { status: 'running', workflowRunId, confirm: null, timeline: { ...(snapshot(existing.id).timeline ?? {}), submittedAt: new Date().toISOString() } }));
+				await store.mutate((s) => store.patchRun(s, existing.id, { status: 'running', workflowRunId, confirm: null, timeline: { submittedAt: new Date().toISOString() } }));
 				return finishRun(existing.id, { projectId: existing.projectId, workflowRunId, viewNodeId: existing.viewNodeId, waitMs, mode });
 			}
 
 			const runId = await store.mutate((state) => {
-				const run = {
-					id: store.nextRunId(state),
+				const run = store.appendRun(state, {
 					projectId: '', projectName: '',
 					target: String(args.target ?? 'image'),
 					prompt: String(args.prompt ?? '').slice(0, 500),
@@ -890,11 +846,9 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 					status: 'resolving',
 					viewNodeId: '', workflowRunId: '',
 					creditsEstimated: undefined, creditsActual: undefined,
-					assets: [], startedAt: new Date().toISOString(), endedAt: '',
+					startedAt: new Date().toISOString(), endedAt: '',
 					error: null, confirm: null,
-					timeline: {}, references: [], detail: null, facts: null, enriched: false,
-				};
-				store.appendRun(state, run);
+				});
 				return run.id;
 			});
 
@@ -932,8 +886,8 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 				if (viewNodeId === '') throw Object.assign(new Error('createGenerationTarget 成功但没解析出 viewNodeId: ' + firstLine(JSON.stringify(targetRes), 200)), { classification: 'indeterminate' });
 				await store.mutate((s) => store.patchRun(s, runId, { viewNodeId, status: 'planning', timeline: { targetAt: new Date().toISOString() } }));
 
-				const refs = await resolveReferences(runId, projectId, args.references);
-				if (refs.length > 0) await store.mutate((s) => store.patchRun(s, runId, { references: refs.map((r) => ({ viewNodeId: r.viewNodeId, slotName: r.slotName ?? '' })) }));
+				const { refs, assetIds } = await resolveReferences(runId, projectId, args.references);
+				if (refs.length > 0) await store.mutate((s) => store.patchRun(s, runId, { refs: assetIds, references: refs.map((r) => ({ viewNodeId: r.viewNodeId, slotName: r.slotName ?? '' })) }));
 
 				await requireOp('planGeneration');
 				const planSchema = await opDetail('planGeneration');
@@ -997,7 +951,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 					creditsEstimated: Number.isFinite(estimate) ? estimate : undefined,
 					definitionName: String(plannedDefinition?.name ?? '') || undefined,
 					detail: detailMeta,
-					timeline: { ...(snapshot(runId).timeline ?? {}), plannedAt: new Date().toISOString() },
+					timeline: { plannedAt: new Date().toISOString() },
 				}));
 				const planOps = Array.isArray(inner.operations) ? inner.operations : [];
 				if (planOps.length === 0) {
@@ -1031,7 +985,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 
 				const { workflowRunId } = await executePlanOps(runId, planOps);
 				if (workflowRunId === '') throw Object.assign(new Error('plan.operations 执行完但没拿到 workflowRunId（最后一步: ' + firstLine(JSON.stringify(planOps.at(-1)?.name ?? ''), 120) + '）'), { classification: 'indeterminate' });
-				await store.mutate((s) => store.patchRun(s, runId, { status: 'running', workflowRunId, confirm: null, timeline: { ...(snapshot(runId).timeline ?? {}), submittedAt: new Date().toISOString() } }));
+				await store.mutate((s) => store.patchRun(s, runId, { status: 'running', workflowRunId, confirm: null, timeline: { submittedAt: new Date().toISOString() } }));
 				return finishRun(runId, { projectId, workflowRunId, viewNodeId, waitMs, mode });
 			} catch (error) {
 				await failRun(runId, error);
@@ -1050,16 +1004,7 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 		});
 	}
 
-	/**
-	 * 单个 run 的完整详情（面板「运行详情」数据源）：
-	 * journal 快照 + 权威 workflowRun 事实 + 输入/输出节点 + 中间产物预览 URL。
-	 * workflowRunId 缺失（未开始/未到 start）时返回 journal 侧已知部分。
-	 */
-	// --- 运行详情（design §4.3）----------------------------------------------
-	// journal 优先：新 run 的 detail/timeline/references/facts 在生成时已落盘，详情零 CLI。
-	// 老 run（v0.2.2 之前）：活查一次并回填（enriched 标记），之后同样零 CLI。
-	// 非终态 run 不落 facts，每次活查——indeterminate 的活查结果就是 reconcile 证据。
-
+	// 运行详情使用已存的日志和工作流事实。
 	// 定义元数据进程内缓存（definitionId → { name, capability, … }），只缓存命中，失败下次再查
 	const defMetaCache = new Map();
 	async function definitionMetaOf(definitionId, projectId) {
@@ -1103,71 +1048,49 @@ export function createOrchestrator({ cliBin = 'az8', logger, jobs, runner } = {}
 		return withSession(async () => {
 			let run = snapshot(runId);
 			if (run === undefined) throw new store.StoreError(`run ${runId} 不存在`);
-			// 会话按需开：journal 里什么都有的时候，一次 az8 都不调
 			let sessionReady = false;
 			let sessionError = '';
-			const needSession = async () => {
-			if (sessionReady) return;
-			if (sessionError !== '') throw new Error(sessionError);
-			await ensureSession(run.projectId);
-			sessionReady = true;
-			};
-			const guard = async (fn) => {
-			try { await fn(); }
-			catch (error) { sessionError = sessionError || firstLine(error?.message); }
-			};
-			// 终态且已落盘 → 用 journal；否则活查
+			async function needSession() {
+				if (sessionReady) return;
+				await ensureSession(run.projectId);
+				sessionReady = true;
+			}
+
 			const terminal = JOURNAL_TERMINAL.has(run.status);
-			let facts = terminal && run.facts != null ? run.facts : null;
-			const patch = {};
-			// ① 权威事实
-			if (run.projectId !== '' && run.workflowRunId !== '' && facts === null) {
-			await guard(async () => {
-				await needSession();
-				facts = scrubFacts(await getRunFacts(run.workflowRunId));
-				if (terminal && typeof facts.status === 'string') patch.facts = facts;
-			});
+			let facts = terminal ? run.facts : null;
+			try {
+				if (run.projectId && run.workflowRunId && !facts) {
+					await needSession();
+					facts = scrubFacts(await getRunFacts(run.workflowRunId));
+					if (terminal && typeof facts.status === 'string') {
+						await store.mutate((s) => store.patchRun(s, runId, { facts }));
+					}
+				}
+				run = await ensureDefinitionMeta(run, needSession);
+			} catch (error) {
+				sessionError = firstLine(error.message);
 			}
-			// ② 老 run 回填：严格按 workflowRunId 匹配 history；最多试 3 次（节点被删时不无限重试）
-			if (sessionError === '' && run.projectId !== '' && run.viewNodeId !== '' && run.enriched !== true
-			&& (run.detail == null || Object.keys(run.timeline ?? {}).length === 0 || !Array.isArray(run.references))) {
-			const tries = (run.enrichTries ?? 0) + 1;
-			patch.enrichTries = tries;
-			if (tries >= 3) patch.enriched = true;
-			await guard(async () => {
-				await needSession();
-				const json = await callOk(['session', 'query', 'canvas.detail', '--view-node-id', run.viewNodeId], 'canvas.detail', 30_000);
-				const node = deepScan(json, (v) => v !== null && typeof v === 'object' && v.id === run.viewNodeId)[0];
-				if (node !== undefined) Object.assign(patch, backfillFromHistory(run, node, pickHistory(node, run)));
-				patch.enriched = true; // 节点已不在画布上也标记完成：没有可回填的东西
-			});
-			}
-			if (Object.keys(patch).length > 0) {
-			await store.mutate((s) => store.patchRun(s, runId, patch));
-			run = snapshot(runId);
-			}
-			// ③ 模型名
-			if (sessionError === '') {
-			const named = await ensureDefinitionMeta(run, needSession).catch((error) => { sessionError = sessionError || firstLine(error?.message); return run; });
-			run = named;
-			}
-			// ④ 组装
 			const state = store.loadState();
 			const view = buildRunDetail(run, facts, state);
-			// ⑤ 预览：中间产物按 coreNodeId、引用按 viewNodeId 下到 cache（≤3/≤4，磁盘已有则复用）
-			if (sessionError === '' && run.projectId !== '') {
+
+			// Reuse local upstream assets before requesting any previews.
+			async function preview(item, ref) {
+				if (sessionError || !run.projectId) return;
+				try {
+					await needSession();
+					const hit = await previewCanvasNode(run.projectId, ref);
+					if (hit) { item.url = hit.url; item.kind = hit.kind; }
+				} catch (error) {
+					sessionError = firstLine(error.message);
+				}
+			}
 			for (const item of view.intermediates.slice(0, 3)) {
-				let hit = null;
-				await guard(async () => { await needSession(); hit = await previewCanvasNode(run.projectId, { coreNodeId: item.coreNodeId }); });
-				if (hit !== null) { item.url = hit.url; item.kind = hit.kind; }
+				await preview(item, { coreNodeId: item.coreNodeId });
 			}
 			for (const input of view.inputs.slice(0, 4)) {
-				const assetId = state.runs.find((r) => r.id === input.upstreamRunId)?.assets?.[0];
-				if (assetId !== undefined) { input.assetId = assetId; continue; }
-				let hit = null;
-				await guard(async () => { await needSession(); hit = await previewCanvasNode(run.projectId, { viewNodeId: input.viewNodeId }); });
-				if (hit !== null) { input.url = hit.url; input.kind = hit.kind; }
-			}
+				const assetId = store.getRun(state, input.upstreamRunId)?.assets[0];
+				if (assetId) input.assetId = assetId;
+				else await preview(input, { viewNodeId: input.viewNodeId });
 			}
 			return { ok: true, ...view, ...(sessionError !== '' ? { factsError: sessionError } : {}) };
 		});

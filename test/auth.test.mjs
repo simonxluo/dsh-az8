@@ -97,7 +97,7 @@ assert.ok(dlEntry && close3 && close3.end < dlEntry.end, `切会话不应被 can
 // 6) 会话级互斥锁：持锁序列（waitRun 持 p1 会话）执行期间，另一个要切会话的序列（definitions p2）
 //    必须等它结束；同时面板轮询 status() 不需要会话，不被锁阻塞（长等待也不占 cliQueue）。
 const store6 = await import('../store.js');
-await store6.mutate((s) => store6.appendRun(s, { id: 'r1', projectId: 'p1', projectName: 'p1', target: 'image', prompt: 'x', definitionId: '', definitionName: '', status: 'running', viewNodeId: 'vn-1', workflowRunId: 'wr-1', assets: [], startedAt: '', endedAt: '', error: null, confirm: null, refs: [] }));
+await store6.mutate((s) => store6.appendRun(s, { projectId: 'p1', projectName: 'p1', target: 'image', prompt: 'x', definitionId: '', definitionName: '', status: 'running', viewNodeId: 'vn-1', workflowRunId: 'wr-1', assets: [], startedAt: '', endedAt: '', error: null, confirm: null, refs: [] }));
 const t6 = Date.now();
 const trace6 = [];
 const ok6 = (json) => ({ exitCode: 0, killed: false, classification: 'ok', stdout: JSON.stringify(json), stderr: '', json });

@@ -13,6 +13,7 @@
  * 对话内出图与面板共用 media 路由：markdown 相对 URL（同源，无 CORS）。
  */
 import { createReadStream } from 'node:fs';
+import { pipeline } from 'node:stream';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as store from './store.js';
@@ -36,6 +37,14 @@ const MIME_TYPES = {
 	'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif',
 	'video/mp4': '.mp4', 'video/webm': '.webm', 'audio/mpeg': '.mp3', 'audio/wav': '.wav',
 };
+
+// Headers have already been sent. On read errors or a client disconnect,
+// pipeline closes both ends without attempting a second HTTP response.
+function streamFile(file, response, options) {
+	pipeline(createReadStream(file, options), response, err => {
+		if (err && !response.destroyed) response.destroy();
+	});
+}
 
 function sendJson(response, status, value) {
 	const payload = JSON.stringify(value);
@@ -152,7 +161,7 @@ function serveMedia(request, response, query) {
 		}
 		if (range === undefined) {
 			response.writeHead(200, { ...base, 'content-length': size });
-			createReadStream(file).pipe(response);
+			streamFile(file, response);
 			return;
 		}
 		response.writeHead(206, {
@@ -160,7 +169,7 @@ function serveMedia(request, response, query) {
 			'content-length': range.end - range.start + 1,
 			'content-range': `bytes ${range.start}-${range.end}/${size}`,
 		});
-		createReadStream(file, { start: range.start, end: range.end }).pipe(response);
+		streamFile(file, response, { start: range.start, end: range.end });
 	}).catch(() => {
 		sendJson(response, 404, { ok: false, error: `asset file missing on disk: ${asset.filename}` });
 	});
@@ -189,6 +198,7 @@ function guarded(handler) {
 export function installPanelWeb(ctx, orch, creditsProvider) {
 	ctx.inject(['webServer'], (webCtx) => {
 		let creditsCache = { at: 0, value: null };
+		let creditsRequest, projectRequest;
 		webCtx.effect(() => webCtx.webServer.register({
 			kind: 'exact',
 			path: CREDITS_ROUTE,
@@ -199,7 +209,8 @@ export function installPanelWeb(ctx, orch, creditsProvider) {
 				// 5 分钟缓存：credits 轮询太勤会高频 spawn az8，触发 refresh token 重用检测。
 				if (Date.now() - creditsCache.at > 300_000) {
 					try {
-						const status = await creditsProvider();
+						creditsRequest ??= Promise.resolve().then(creditsProvider).finally(() => { creditsRequest = null; });
+						const status = await creditsRequest;
 						creditsCache = { at: Date.now(), value: status };
 					} catch (error) {
 						if (creditsCache.value === null) {
@@ -287,12 +298,12 @@ export function installPanelWeb(ctx, orch, creditsProvider) {
 					if (range === undefined) {
 						response.writeHead(200, { ...base, 'content-length': info.size });
 						if (request.method === 'HEAD') { response.end(); return; }
-						createReadStream(file).pipe(response);
+						streamFile(file, response);
 						return;
 					}
 					response.writeHead(206, { ...base, 'content-length': range.end - range.start + 1, 'content-range': `bytes ${range.start}-${range.end}/${info.size}` });
 					if (request.method === 'HEAD') { response.end(); return; }
-					createReadStream(file, { start: range.start, end: range.end }).pipe(response);
+					streamFile(file, response, { start: range.start, end: range.end });
 				} catch {
 					sendJson(response, 404, { ok: false, error: `no cached preview for node ${node}` });
 				}
@@ -310,7 +321,10 @@ export function installPanelWeb(ctx, orch, creditsProvider) {
 						// GET 时若面板要求刷新项目缓存，带 ?refresh=projects 活查一次（status 只读缓存，活查走 projectsList）。
 						const url = new URL(request.url ?? '/', 'http://localhost');
 						if (url.searchParams.get('refresh') === 'projects') {
-							try { await orch.projectsList(); } catch { /* 保留缓存 */ }
+							try {
+								projectRequest ??= Promise.resolve().then(() => orch.projectsList()).finally(() => { projectRequest = null; });
+								await projectRequest;
+							} catch { /* 保留缓存 */ }
 						}
 						sendJson(response, 200, panelSnapshot());
 						return;

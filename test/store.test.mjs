@@ -22,14 +22,13 @@ assert.deepEqual(fresh.runs, []);
 
 // 2) 水位线 id：删除最大 id 后不复用
 await store.mutate((s) => {
-	store.appendRun(s, { id: store.nextRunId(s), status: 'resolving' }); // r1
-	store.appendRun(s, { id: store.nextRunId(s), status: 'resolving' }); // r2
+	store.appendRun(s, { status: 'resolving' }); // r1
+	store.appendRun(s, { status: 'resolving' }); // r2
 });
 await store.mutate((s) => { s.runs = s.runs.filter((r) => r.id !== 'r2'); });
 await store.mutate((s) => {
-	const id = store.nextRunId(s);
+	const { id } = store.appendRun(s, { status: 'resolving' });
 	assert.equal(id, 'r3', 'id 水位线不应复用已删除的 r2');
-	store.appendRun(s, { id, status: 'resolving' });
 });
 assert.equal(store.loadState().runs.length, 2);
 
@@ -43,7 +42,7 @@ assert.throws(() => store.settingsPatch({}));
 // 4) journal 裁剪到 RUN_LIMIT
 await store.mutate((s) => {
 	for (let i = 0; i < store.RUN_LIMIT + 20; i++) {
-		store.appendRun(s, { id: store.nextRunId(s), status: 'failed' });
+		store.appendRun(s, { status: 'failed' });
 	}
 });
 assert.equal(store.loadState().runs.length, store.RUN_LIMIT);

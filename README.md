@@ -64,7 +64,11 @@ markdown 直贴 / 技能包三级披露；云端通道严格遵守
 「中间产物」按血缘取：本次 Run 的 outputs 里没有入库的条目。单步工作流（如文生图）
 只有最终产物，面板会直说没有中间产物，不拿画布上的其他节点充数。
 
+**升级至 0.3.0** 前请备份 `state.json` 和媒体。运行时只接受结构完整的 schema v2，旧版 v1、缺少引用字段或编号计数落后的文件会报错。启动不会迁移文件，查看详情不会再从画布历史补写参数。旧文件请先离线整理，或使用独立的新状态文件和资产目录。
+
 ## 安装
+
+可在 DSH 插件发现中添加[项目索引](https://raw.githubusercontent.com/simonxluo/dsh-az8/main/market/index.json)，选择 `dsh-az8` 安装或更新。
 
 前置：[az8 CLI](https://www.npmjs.com/package/@everfir/az8-cli) 已安装且
 `az8 whoami` 可用。凭证由 az8 CLI 按操作系统用户保管，本插件不接触。

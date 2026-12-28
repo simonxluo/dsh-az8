@@ -223,12 +223,6 @@ export function buildTools(orch) {
 					const projectId = a.projectId ?? state.settings.defaultProjectId;
 					if (!projectId) throw new store.StoreError('需要 projectId（或先设置默认项目）');
 					const asset = await orch.downloadOne(projectId, { viewNodeId: a.viewNodeId }, runId);
-					if (runId !== 'manual') {
-						await store.mutate((s) => {
-							const run = store.getRun(s, runId);
-							if (run !== undefined && !run.assets.includes(asset.id)) run.assets.push(asset.id);
-						});
-					}
 					return { asset };
 				}
 				throw new store.StoreError('action 需是 upload 或 download');

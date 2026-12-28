@@ -7,7 +7,7 @@
  * $DSH_HOME/integrations/dsh-az8/。
  */
 import { mkdir, rename, writeFile } from 'node:fs/promises';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -73,37 +73,47 @@ export function defaultState() {
 	};
 }
 
-function normalize(loaded) {
-	const base = defaultState();
-	if (loaded === null || typeof loaded !== 'object') return base;
-	const merged = { ...base, ...loaded };
-	merged.settings = { ...base.settings, ...(loaded.settings ?? {}) };
-	merged.meta = { ...base.meta, ...(loaded.meta ?? {}) };
-	merged.meta.idSeq = { ...base.meta.idSeq, ...(loaded.meta?.idSeq ?? {}) };
-	for (const key of ['projectsCache', 'runs', 'assets']) {
-		merged[key] = Array.isArray(loaded[key]) ? loaded[key] : [];
+const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const ids = (list) => Array.isArray(list) && list.every((id) => typeof id === 'string');
+
+function checkState(state) {
+	if (state?.schemaVersion !== 2) throw new StoreError('state.json 需要 schemaVersion 2，请先检查文件版本');
+	const { settings, meta, runs, assets, canvasCache, projectsCache } = state;
+	if (!record(settings) || typeof settings.defaultProjectId !== 'string'
+		|| !Object.entries(SETTINGS_LIMITS).every(([key, { min, max }]) =>
+			Number.isInteger(settings[key]) && settings[key] >= min && settings[key] <= max)
+		|| !record(canvasCache) || !Array.isArray(projectsCache) || !projectsCache.every(record)
+		|| !record(meta?.idSeq) || !Array.isArray(runs) || !Array.isArray(assets)) {
+		throw new StoreError('state.json 结构不完整，请检查设置、缓存和索引');
 	}
-	// v2：canvasCache 数组防护；资产/run 逐条补全血缘字段（refs/source/contentId/group*）。
-	const cache = loaded.canvasCache;
-	merged.canvasCache = cache !== null && typeof cache === 'object' && !Array.isArray(cache) ? cache : {};
-	for (const a of merged.assets) {
-		if (!Array.isArray(a.refs)) a.refs = [];
-		if (a.source !== 'imported' && a.source !== 'generated') a.source = a.runId ? 'generated' : 'imported';
-		if (typeof a.contentId !== 'string') a.contentId = '';
-		if (typeof a.groupId !== 'string') a.groupId = '';
-		if (typeof a.groupName !== 'string') a.groupName = '';
+	for (const [prefix, entries] of [['a', assets], ['r', runs]]) {
+		const seq = meta.idSeq[prefix];
+		const seen = new Set();
+		if (!Number.isSafeInteger(seq) || seq < 0) throw new StoreError('state.json 编号无效');
+		for (const entry of entries) {
+			const id = entry?.id;
+			if (typeof id !== 'string' || id[0] !== prefix || !/^[1-9]\d*$/.test(id.slice(1))
+				|| Number(id.slice(1)) > seq || seen.has(id) || !ids(entry.refs)) {
+				throw new StoreError('state.json 编号或引用无效');
+			}
+			seen.add(id);
+		}
 	}
-	for (const r of merged.runs) if (!Array.isArray(r.refs)) r.refs = [];
-	return merged;
+	if (!runs.every((r) => ids(r.assets) && record(r.timeline) && Array.isArray(r.references) && r.references.every(record))
+		|| !assets.every((a) => ['imported', 'generated'].includes(a.source)
+			&& typeof a.contentId === 'string' && typeof a.groupId === 'string' && typeof a.groupName === 'string')) {
+		throw new StoreError('state.json 运行日志或资产不完整');
+	}
+	return state;
 }
 
 export function loadState() {
-	const file = getStateFile();
-	if (!existsSync(file)) return defaultState();
 	try {
-		return normalize(JSON.parse(readFileSync(file, 'utf8')));
+		return checkState(JSON.parse(readFileSync(getStateFile(), 'utf8')));
 	} catch (error) {
-		throw new StoreError(`state.json 解析失败（${file}）: ${String(error?.message ?? error).split('\n', 1)[0]}`);
+		if (error.code === 'ENOENT') return defaultState();
+		if (error instanceof StoreError) throw error;
+		throw new StoreError('state.json 读取或解析失败，请检查原文件');
 	}
 }
 
@@ -132,21 +142,12 @@ export function mutate(fn) {
 
 // --- 水位线 id（prefix r/a，不复用已删 id）--------------------------------------
 
-function nextIdIn(list, prefix, meta) {
-	let max = 0;
-	for (const entry of list) {
-		const m = /^([ra])(\d+)$/.exec(String(entry?.id ?? ''));
-		if (m !== null && m[1] === prefix) max = Math.max(max, Number(m[2]));
-	}
-	const seq = meta.idSeq ?? {};
-	const next = Math.max(max, Number(seq[prefix]) || 0) + 1;
-	if (meta.idSeq === null || typeof meta.idSeq !== 'object') meta.idSeq = {};
-	meta.idSeq[prefix] = next;
+function nextId(state, prefix) {
+	const next = state.meta.idSeq[prefix] + 1;
+	if (!Number.isSafeInteger(next)) throw new StoreError('状态编号超出范围');
+	state.meta.idSeq[prefix] = next;
 	return prefix + next;
 }
-
-export function nextRunId(state) { return nextIdIn(state.runs, 'r', state.meta); }
-export function nextAssetId(state) { return nextIdIn(state.assets, 'a', state.meta); }
 
 // --- settings ----------------------------------------------------------------
 
@@ -171,7 +172,11 @@ export function settingsPatch(patch = {}) {
 
 // --- runs journal / assets ------------------------------------------------------
 
-export function appendRun(state, run) {
+export function appendRun(state, fields) {
+	const run = {
+		assets: [], refs: [], timeline: {}, references: [], detail: null, facts: null,
+		...fields, id: nextId(state, 'r'),
+	};
 	state.runs.unshift(run);
 	if (state.runs.length > RUN_LIMIT) state.runs.length = RUN_LIMIT;
 	return run;
@@ -180,7 +185,9 @@ export function appendRun(state, run) {
 export function patchRun(state, runId, patch) {
 	const run = state.runs.find((x) => x.id === runId);
 	if (run === undefined) throw new StoreError(`run ${runId} 不存在`);
-	Object.assign(run, patch);
+	const { timeline, ...fields } = patch;
+	if (timeline) Object.assign(run.timeline, timeline);
+	Object.assign(run, fields);
 	return run;
 }
 
@@ -188,7 +195,11 @@ export function getRun(state, runId) {
 	return state.runs.find((x) => x.id === runId);
 }
 
-export function appendAsset(state, asset) {
+export function appendAsset(state, fields) {
+	const asset = {
+		refs: [], contentId: '', groupId: '', groupName: '',
+		...fields, id: nextId(state, 'a'),
+	};
 	state.assets.unshift(asset);
 	if (state.assets.length > ASSET_LIMIT) state.assets.length = ASSET_LIMIT;
 	return asset;
@@ -207,32 +218,13 @@ export function setProjectsCache(state, projects) {
 	})).filter((p) => p.id !== '');
 }
 
-// --- schema v2：迁移 / 血缘 / canvasCache ---------------------------------------
-
-// v1 → v2 幂等迁移：先备份原文件（0600），再经 normalize 补全 v2 字段后原子写回。
-export async function migrateToV2() {
-	const file = getStateFile();
-	if (!existsSync(file)) return { migrated: false };
-	const raw = readFileSync(file, 'utf8');
-	let parsed;
-	try { parsed = JSON.parse(raw); } catch { throw new StoreError(`state.json 解析失败: ${file}`); }
-	if (parsed?.schemaVersion === 2) return { migrated: false };
-	const backup = `${file}.v1.bak`;
-	await mkdir(dirname(file), { recursive: true });
-	await writeFile(backup, raw, { mode: 0o600 });
-	const state = normalize(parsed);           // normalize 已做 v2 补全
-	state.schemaVersion = 2;
-	await saveState(state);
-	return { migrated: true, backup };
-}
-
 // 资产血缘：直接引用（refs）与被引用（derived）。
 export function lineageOf(state, assetId) {
 	const asset = state.assets.find((a) => a.id === assetId) ?? null;
 	if (asset === null) return { asset: null, refs: [], derived: [] };
-	const refs = (asset.refs ?? []).map((id) => state.assets.find((a) => a.id === id))
+	const refs = asset.refs.map((id) => state.assets.find((a) => a.id === id))
 		.filter((a) => a !== undefined);
-	const derived = state.assets.filter((a) => (a.refs ?? []).includes(assetId));
+	const derived = state.assets.filter((a) => a.refs.includes(assetId));
 	return { asset, refs, derived };
 }
 
