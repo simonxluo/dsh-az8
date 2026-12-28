@@ -1,0 +1,40 @@
+{
+  "format": 1,
+  "title": {
+    "en": "AZ8 Generation",
+    "zh": "AZ8 生成 · 项目索引"
+  },
+  "plugins": [
+    {
+      "name": "dsh-az8",
+      "author": "simonxluo",
+      "homepage": "https://github.com/simonxluo/dsh-az8",
+      "repository": {
+        "url": "https://github.com/simonxluo/dsh-az8"
+      },
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij4KICA8ZGVmcz4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYmciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjNWIyYmQ5Ii8+CiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2I4MmI4ZiIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICA8L2RlZnM+CiAgPHJlY3QgeD0iMiIgeT0iMiIgd2lkdGg9IjYwIiBoZWlnaHQ9IjYwIiByeD0iMTQiIGZpbGw9InVybCgjYmcpIi8+CiAgPHBhdGggZD0iTTE0IDQ2IEwyNiAxOCBMMzQgMTggTDQ2IDQ2IEwzOCA0NiBMMzYgNDAgTDI0IDQwIEwyMiA0NiBaIE0yNi41IDM0IEwzMy41IDM0IEwzMCAyNCBaIiBmaWxsPSIjZmZmZmZmIi8+CiAgPHJlY3QgeD0iNDYiIHk9IjI2IiB3aWR0aD0iNC41IiBoZWlnaHQ9IjIwIiByeD0iMi4yNSIgZmlsbD0iI2ZmZmZmZiIgb3BhY2l0eT0iMC45Ii8+CiAgPGNpcmNsZSBjeD0iNDguMiIgY3k9IjIwIiByPSIzIiBmaWxsPSIjZmZmZmZmIiBvcGFjaXR5PSIwLjkiLz4KPC9zdmc+Cg==",
+      "title": {
+        "en": "AZ8 Generation",
+        "zh": "AZ8 生成"
+      },
+      "description": {
+        "en": "Generate images/videos in chat via the az8 CLI: quote gate, run journal, asset panel and skill packs.",
+        "zh": "在对话里通过 az8 CLI 生成图片/视频：报价闸门、运行日志、资产面板与技能包。"
+      },
+      "versions": [
+        {
+          "version": "0.3.0",
+          "publishTimestamp": 1798448150,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/simonxluo/dsh-az8",
+            "commit": "39876717818d848de71818502e7f51096061d2ab"
+          },
+          "engines": {
+            "dsh": ">=0.2.1-rc.1"
+          }
+        }
+      ]
+    }
+  ]
+}
